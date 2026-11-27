@@ -1,0 +1,32 @@
+{
+  "name": "DCRM-精选客户-客户经理级接口-已联系客户任务数",
+  "summary": "【DCRM模块｜字段暂定，待接口定稿后按desc替换】仅当初始两个机构级接口均返回0（判定为客户经理）时调用，汇总个人精选客户联系任务完成情况",
+  "method": "POST",
+  "url": "https://api.yourbank.com/dcrm/manager/featured-customer/task-count",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "staffId": "10086",
+    "queryDate": "2026-11-26"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "contactedFeaturedTaskCount": 2,
+      "pendingFeaturedTaskCount": 6
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "staffId": "[暂定入参] 必填，动态传，客户经理工号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "response.data.contactedFeaturedTaskCount": "[暂定出参] 客户经理个人已联系精选客户任务数",
+    "response.data.pendingFeaturedTaskCount": "[暂定出参] 客户经理个人待联系精选客户任务数"
+  }
+}

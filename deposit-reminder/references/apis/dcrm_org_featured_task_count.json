@@ -1,0 +1,30 @@
+{
+  "name": "DCRM-精选客户-机构级接口-已联系客户任务数",
+  "summary": "【DCRM模块｜字段暂定，待接口定稿后按desc替换】查询机构级已联系精选客户任务数，用于初始角色判定及事项2达标判定",
+  "method": "POST",
+  "url": "https://api.yourbank.com/dcrm/org/featured-customer/task-count",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "queryDate": "2026-11-26"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "contactedFeaturedTaskCount": 4,
+      "totalFeaturedTaskCount": 15
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "response.data.contactedFeaturedTaskCount": "[暂定出参] 已联系精选客户任务数（数字）；与存款接力棒机构级接口共同用于初始角色判定（均=0为客户经理，任一>0为网点主任），且>0即满足事项2条件之一",
+    "response.data.totalFeaturedTaskCount": "[暂定出参] 精选客户总任务数（展示辅助字段）"
+  }
+}

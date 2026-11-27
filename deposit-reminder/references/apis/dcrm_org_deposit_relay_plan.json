@@ -1,0 +1,32 @@
+{
+  "name": "DCRM-存款接力棒特定时间内做方案情况",
+  "summary": "【DCRM模块｜字段暂定，待接口定稿后按desc替换】查询机构级每周一存款接力棒特定时间内做方案次数，与YUPS资产配置接口任一>0即判定事项5完成",
+  "method": "POST",
+  "url": "https://api.yourbank.com/dcrm/org/deposit-relay/plan-stats",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "queryDate": "2026-11-26",
+    "periodType": "WEEKLY_MONDAY"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "planCreatedCount": 2,
+      "statPeriod": "2026-11-23~2026-11-26"
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "periodType": "[暂定入参] 选填，默认 WEEKLY_MONDAY（每周一统计周期）",
+    "response.data.planCreatedCount": "[暂定出参] 特定时间内制作存款/财富方案次数（数字），> 0 即满足事项5条件之一",
+    "response.data.statPeriod": "[暂定出参] 统计起止周期说明"
+  }
+}

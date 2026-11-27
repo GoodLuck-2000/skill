@@ -1,0 +1,38 @@
+{
+  "name": "DCRM-存款接力棒-客户经理级接口",
+  "summary": "【DCRM模块｜字段暂定，待接口定稿后按desc替换】仅当初始两个机构级接口均返回0（判定为客户经理）时调用，汇总个人存款接力棒处理情况",
+  "method": "POST",
+  "url": "https://api.yourbank.com/dcrm/manager/deposit-relay/query",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "staffId": "10086",
+    "queryDate": "2026-11-26"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "handledCount": 3,
+      "pendingCount": 5,
+      "contactedCustomers": [
+        "王某",
+        "陈某",
+        "刘某"
+      ]
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "staffId": "[暂定入参] 必填，动态传，客户经理工号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "response.data.handledCount": "[暂定出参] 客户经理个人今日存款接力棒已处理数量",
+    "response.data.pendingCount": "[暂定出参] 客户经理个人待处理线索数量",
+    "response.data.contactedCustomers": "[暂定出参] 已联系客户清单（用于向客户经理直接总结展示）"
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "name": "YUPS-资产配置使用次数查询接口-机构级",
+  "summary": "【YUPS模块｜字段暂定，待接口定稿后按desc替换】查询机构级每周一资产配置使用次数，与DCRM特定时间内做方案情况任一>0即判定事项5完成",
+  "method": "POST",
+  "url": "https://api.yourbank.com/yups/org/asset-allocation/usage-count",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "queryDate": "2026-11-26",
+    "periodType": "WEEKLY_MONDAY"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "usageCount": 1
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "periodType": "[暂定入参] 选填，默认 WEEKLY_MONDAY（每周一统计周期）",
+    "response.data.usageCount": "[暂定出参] 机构级资产配置使用次数（数字），> 0 即满足事项5条件之一"
+  }
+}

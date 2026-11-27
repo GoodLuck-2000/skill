@@ -1,0 +1,28 @@
+{
+  "name": "DCRM-YM-智能体陪练使用次数查询接口",
+  "summary": "【DCRM-YM模块｜字段暂定，待接口定稿后按desc替换】查询机构级网点智能体陪练使用次数，>0即判定事项4完成",
+  "method": "POST",
+  "url": "https://api.yourbank.com/dcrm-ym/org/ai-coach/usage-count",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "queryDate": "2026-11-26"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "usageCount": 4
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "response.data.usageCount": "[暂定出参] 网点智能体陪练使用次数（数字），> 0 即判定事项4达标"
+  }
+}

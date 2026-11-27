@@ -1,0 +1,39 @@
+{
+  "name": "DCRM-精选客户-机构级接口-客户经理每人已联系",
+  "summary": "【DCRM模块｜字段暂定，待接口定稿后按desc替换】对应事项2第3个机构级接口：查询机构下各客户经理的已联系客户数，任意一人>0即判定事项2完成",
+  "method": "POST",
+  "url": "https://api.yourbank.com/dcrm/org/featured-customer/manager-stats",
+  "headers": {
+    "Content-Type": "application/json",
+    "Authorization": "Bearer {{SKILL_API_TOKEN}}"
+  },
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "queryDate": "2026-11-26"
+  },
+  "response": {
+    "code": 200,
+    "message": "success",
+    "data": {
+      "managerStats": [
+        {
+          "staffId": "10086",
+          "staffName": "张明",
+          "contactedCount": 3
+        },
+        {
+          "staffId": "10087",
+          "staffName": "李华",
+          "contactedCount": 0
+        }
+      ]
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，动态传，网点机构号",
+    "queryDate": "[暂定入参] 必填，动态传，查询日期（YYYY-MM-DD）",
+    "response.data.managerStats": "[暂定出参] 客户经理明细数组，每项含 staffId/staffName/contactedCount；任意一人 contactedCount > 0 即满足事项2条件之一"
+  }
+}

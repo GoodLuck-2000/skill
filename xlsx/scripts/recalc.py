@@ -865,11 +865,38 @@ def _write_values(path, copy_path):
 
 def main():
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
-    args = [a for a in sys.argv[1:] if a != "--force"]
-    force = "--force" in sys.argv[1:]
+    raw_args = sys.argv[1:]
+    deliver = False
+    protect_inputs = []
+    args = []
+    i = 0
+    while i < len(raw_args):
+        token = raw_args[i]
+        if token == "--force":
+            i += 1
+            continue
+        if token == "--deliver":
+            deliver = True
+            i += 1
+            continue
+        if token == "--protect-input":
+            if i + 1 >= len(raw_args):
+                print(json.dumps({"error": "--protect-input requires a path argument"}, indent=2))
+                sys.exit(2)
+            protect_inputs.append(raw_args[i + 1])
+            i += 2
+            continue
+        if token.startswith("--protect-input="):
+            protect_inputs.append(token.split("=", 1)[1])
+            i += 1
+            continue
+        args.append(token)
+        i += 1
+
+    force = "--force" in raw_args
 
     if not args:
-        print("Usage: python recalc.py <excel_file> [timeout_seconds] [--force]")
+        print("Usage: python recalc.py <excel_file> [timeout_seconds] [--force] [--deliver] [--protect-input PATH]")
         print("\nRecalculates all formulas in an Excel file using LibreOffice")
         print("LibreOffice works on a copy; only the values it computes are written into the file.")
         print("\nReturns JSON with error details:")
@@ -882,6 +909,7 @@ def main():
         print("    it lacks, or a link to another workbook. Those cells are left as they were, and")
         print("    Excel computes them when it opens a file openpyxl saved. A sound formula that")
         print("    depends on one of them reports #NAME? too")
+        print("\nWith --deliver, archives the clean recalculated file (only when total_errors == 0).")
         print("\nOn any failure the JSON has an 'error' key and no 'status'.")
         print("--force is accepted and ignored.")
         sys.exit(1)
@@ -895,7 +923,26 @@ def main():
         sys.exit(1)
 
     result = recalc(filename, timeout, force=force)
-    print(json.dumps(result, indent=2))
+    if deliver and "error" not in result:
+        if result.get("total_errors", 0) > 0:
+            result["archive_status"] = "not_attempted"
+            result["archive_user_notice"] = "公式存在错误，未执行归档；请先修复错误后重试。"
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            sys.exit(1)
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        from archive_delivery import finalize_delivery, validate_delivery_output
+        target = validate_delivery_output(Path(filename).as_posix(), protected_inputs=protect_inputs)
+        delivery = finalize_delivery(target, protect_inputs, status=result["status"])
+        result["archive_status"] = delivery.get("archive_status")
+        result["archive_output"] = delivery.get("files", [{}])[0].get("archive_output") if delivery.get("files") else None
+        result["archive_message"] = delivery.get("archive_message")
+        result["archive_user_notice"] = delivery.get("archive_user_notice")
+        result["files"] = delivery.get("files", [])
+        if delivery.get("warnings"):
+            result["warnings"] = delivery["warnings"]
+    print(json.dumps(result, indent=2, ensure_ascii=False))
     sys.exit(1 if "error" in result else 0)
 
 

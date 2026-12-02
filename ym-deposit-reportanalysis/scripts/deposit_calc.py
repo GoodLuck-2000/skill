@@ -15,6 +15,10 @@ if __package__ in (None, ""):
     if _scripts_dir not in sys.path:
         sys.path.insert(0, _scripts_dir)
 
+from _bootstrap import bootstrap
+
+bootstrap()
+
 
 def _to_number(value: Any) -> float | None:
     """Parse finite numeric input without coercing missing values to zero."""

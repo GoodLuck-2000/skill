@@ -1,6 +1,6 @@
 # 确定性流程、清理机制与工具调用故障排查
 
-路径定位与任务目录边界统一遵守 [SKILL.md#执行环境约束与首步自检](../SKILL.md#执行环境约束与首步自检)；占位符 `<skill-root>` 必须用宿主本次已确认的真实目录替换并加双引号包裹，严禁回退 `python3` / 系统 Python 或私自执行 `pip`。
+路径定位与任务目录边界统一遵守 [SKILL.md#执行环境约束与首步自检](../SKILL.md#执行环境约束与首步自检)；`<skill-root>` 必须替换为宿主实际读取 `SKILL.md` 的真实目录路径（如 `.skills/ym-deposit-reportanalysis`，严禁原样传入 `<skill-root>` 或改写 `.skills` 为 `skills`），并加双引号包裹；严禁回退 `python3` / 系统 Python、私自执行 `pip`，或直接用 `python -c "import openpyxl/pandas..."` 绕过 `_bootstrap.bootstrap()`。
 
 ---
 

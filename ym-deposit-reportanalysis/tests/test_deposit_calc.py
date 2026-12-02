@@ -141,6 +141,10 @@ class DepositCalcUnitTests(unittest.TestCase):
         self.assertAlmostEqual(attr["reconciliation_diff"], 0.0, places=10)
         self.assertAlmostEqual(attr["contributions_sum"], attr["total_avg_change"], places=10)
 
+    def test_bootstrap_patches_uname_on_import(self):
+        import _bootstrap
+        self.assertTrue(_bootstrap._UNAME_PATCHED)
+
     def test_cli_mode_with_isolated_python(self):
         with tempfile.TemporaryDirectory() as tmp:
             proc = _run_cli(

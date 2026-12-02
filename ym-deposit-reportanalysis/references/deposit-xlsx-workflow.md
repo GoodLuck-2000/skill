@@ -59,7 +59,7 @@
 3. **复杂模板自定义 Python 脚本路径**：
    - 当模板涉及多 Sheet、跨数十家分行按代码对齐、或需同时读取多张源文件并向多个子表写入时：
      1. 先用 `cleanup_task.py plan` 登记临时脚本与暂存文件（见 [execution-and-cleanup.md](./execution-and-cleanup.md)）；
-     2. 在 Python 脚本中用 `openpyxl.load_workbook("模板.xlsx", data_only=False)` 打开模板（`.xlsm` 加 `keep_vba=True`；**严禁保存 `data_only=True` 打开的工作簿**）；
+     2. 在自定义 Python 脚本最顶部**先将 `<真实skill-root>/scripts` 加入 `sys.path` 并先调用 `from _bootstrap import bootstrap; bootstrap()`**（或最先 `import deposit_calc`），避免沙箱中直接导入 `openpyxl`/`numpy`/`pandas` 触发 `os.uname() PermissionError`；再用 `openpyxl.load_workbook("模板.xlsx", data_only=False)` 打开模板（`.xlsm` 加 `keep_vba=True`；**严禁保存 `data_only=True` 打开的工作簿**）；
      3. 导入 `deposit_calc` 计算与校验口径，向非公式单元格（遇合并区写入左上角锚点）赋值并确保每个新增公式单独设置 `number_format`；
      4. 脚本末尾直接调用 `xlsx_delivery.save_workbook_delivery(wb, "成品.xlsx", protected_inputs=[...], source_path="模板.xlsx")`，自动完成 OOXML/形状切片器检查、公式重算、零错误门禁与强制归档。
 

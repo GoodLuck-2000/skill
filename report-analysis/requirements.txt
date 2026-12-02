@@ -1,0 +1,12 @@
+# Preinstalled runtime dependencies for XLSX creation, editing, reading, and validation.
+# Do not run pip install unless an import fails and host policy permits installation.
+openpyxl>=3.0.0
+pandas>=1.1.5
+markitdown>=0.0.1
+defusedxml>=0.7.1
+# Optional for legacy binary .xls reading in inspect_xlsx.py:
+# xlrd>=1.2.0
+# Requires Python >=3.7 with standard-library zlib and xml/expat.
+# Formula recalculation requires LibreOffice (soffice) via scripts/office/soffice.py (skipped cleanly if absent).
+# Automatic task controller requires POSIX file locks (fcntl) and dir_fd/O_NOFOLLOW operations.
+# Default archive publication requires same-filesystem hard links (os.link).

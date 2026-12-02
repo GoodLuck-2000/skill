@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 import openpyxl
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -398,6 +399,67 @@ class XlsxV2ToolsTests(unittest.TestCase):
                 self.assertIn("DEPENDENCY_ERROR", err_buf.getvalue())
         finally:
             os.chdir(orig_cwd)
+
+    def test_7_inspect_resilience_edge_cases(self):
+        # 1. Chartsheet + wide styled blank columns (max_col=16384)
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws["A1"], ws["B1"] = "机构", "余额"
+        ws["A2"], ws["B2"] = "一分行", 100.5
+        ws["XFD1"].fill = PatternFill("solid", fgColor="FFFFFF")
+        wb.create_chartsheet("图表页")
+        wide_path = self.work / "wide_chart.xlsx"
+        wb.save(wide_path)
+        wb.close()
+
+        p_sum = _run_cli("inspect_xlsx.py", [str(wide_path.name)], cwd=self.work)  # positional arg too
+        self.assertEqual(p_sum.returncode, 0, p_sum.stderr)
+        res_sum = json.loads(p_sum.stdout)
+        self.assertEqual(res_sum["status"], "ok")
+        self.assertEqual(len(res_sum["data"]["sheets"][0]["preview_rows"][0]["values"]), 2)
+        self.assertEqual(res_sum["data"]["sheets"][1]["sheet_type"], "chartsheet")
+
+        # 2. Case-variant ZIP entry & corrupt styles.xml fallback + NaN cell handling
+        bad_xlsx = self.work / "corrupt_styles_nan.xlsx"
+        src_xlsx = self.work / "src_formula.xlsx"
+        wb2 = openpyxl.Workbook()
+        ws2 = wb2.active
+        ws2["A1"], ws2["B1"] = "机构", "余额"
+        ws2["A2"], ws2["B2"] = "二分行", "=1+2"
+        wb2.save(src_xlsx)
+        wb2.close()
+        with zipfile.ZipFile(src_xlsx, "r") as zin, zipfile.ZipFile(bad_xlsx, "w") as zout:
+            for item in zin.infolist():
+                name = "xl/Workbook.xml" if item.filename == "xl/workbook.xml" else item.filename
+                data = zin.read(item.filename)
+                if item.filename == "xl/styles.xml":
+                    data = b"<broken>"
+                elif item.filename == "xl/worksheets/sheet1.xml":
+                    data = data.decode("utf-8").replace("<f>1+2</f>", "<v>NaN</v>").encode("utf-8")
+                zout.writestr(name, data)
+
+        p_fb = _run_cli("inspect_xlsx.py", ["--file", "corrupt_styles_nan.xlsx", "--mode", "slice", "--rows", "1:3"], cwd=self.work)
+        self.assertEqual(p_fb.returncode, 0, p_fb.stderr)
+        res_fb = json.loads(p_fb.stdout)
+        self.assertEqual(res_fb["status"], "ok")
+        self.assertIsNone(res_fb["data"]["rows"][1]["cells"]["B"])
+
+        # 3. HTML-disguised .xls bank export with colspan + UTF-16 TSV
+        (self.work / "bank_export.xls").write_text(
+            "<table><tr><th colspan='2'>个人存款</th></tr><tr><td>一分行</td><td>888.88</td></tr></table>",
+            encoding="utf-8",
+        )
+        p_html = _run_cli("inspect_xlsx.py", ["--file", "bank_export.xls", "--mode", "slice", "--unmerge-fill"], cwd=self.work)
+        self.assertEqual(p_html.returncode, 0, p_html.stderr)
+        res_html = json.loads(p_html.stdout)
+        self.assertEqual(res_html["data"]["format"], "xls-html")
+        self.assertEqual(res_html["data"]["rows"][0]["cells"]["B"], "个人存款")
+        self.assertEqual(res_html["data"]["rows"][1]["cells"]["B"], 888.88)
+
+        (self.work / "utf16.tsv").write_bytes("机构\t余额\n一分行\t100\n".encode("utf-16"))
+        p_u16 = _run_cli("inspect_xlsx.py", ["--file", "utf16.tsv", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_u16.returncode, 0, p_u16.stderr)
+        self.assertEqual(json.loads(p_u16.stdout)["data"]["encoding"], "utf-16")
 
 
 if __name__ == "__main__":

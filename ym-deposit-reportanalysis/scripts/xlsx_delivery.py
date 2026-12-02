@@ -153,21 +153,25 @@ def inspect_ooxml_features(path: Path) -> dict:
         bad_member = zf.testzip()
         if bad_member is not None:
             raise ValueError(f"Corrupt ZIP member {bad_member!r} in {path}")
-        names = set(zf.namelist())
-        for required in ("[Content_Types].xml", "_rels/.rels", "xl/workbook.xml"):
-            if required not in names:
+        raw_names = zf.namelist()
+        norm_to_raw = {
+            name.replace("\\", "/").lstrip("./").lower(): name
+            for name in raw_names
+        }
+        for required in ("[content_types].xml", "_rels/.rels", "xl/workbook.xml"):
+            if required not in norm_to_raw:
                 raise ValueError(f"Missing required OOXML package part {required!r}")
         features["zip_crc"] = True
 
-        for member in names:
-            if member.startswith("xl/drawings/") and member.endswith(".xml"):
-                raw = zf.read(member)
+        for norm, raw_name in norm_to_raw.items():
+            if norm.startswith("xl/drawings/") and norm.endswith(".xml"):
+                raw = zf.read(raw_name)
                 if b"<xdr:sp " in raw or b"<xdr:sp>" in raw:
                     features["has_drawings_shapes"] = True
-            if member.startswith("xl/slicers/"):
+            if norm.startswith("xl/slicers/"):
                 features["has_slicers"] = True
 
-        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+        wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
         for elem in wb_root.iter():
             tag = elem.tag.rsplit("}", 1)[-1]
             if tag == "sheet":

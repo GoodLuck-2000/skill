@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -534,6 +535,132 @@ class XlsxV2ToolsTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(p_bad.returncode, 2)
+
+    def test_9_run_py_temp_discovery_inline_c_and_chinese_quotes(self):
+        # Create workbook with Chinese curly quotes in both filename and sheet name
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "明细“A”"
+        ws["A1"], ws["B1"] = "支行名称", "年增量"
+        ws["A2"], ws["B2"] = "示例支行", -12.34
+        real_fname = "个人存款“双负”支行清单(20260831).xlsx"
+        wb.save(self.work / real_fname)
+        wb.close()
+
+        ascii_fname = './个人存款"双负"支行清单(20260831).xlsx'
+
+        # 1. inspect_xlsx.py resolves Chinese smart quotes & returns resolved_file
+        p_insp = _run_cli(
+            "inspect_xlsx.py",
+            ["--file", ascii_fname, "--sheet", '明细"A"', "--mode", "slice", "--rows", "1:2"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_insp.returncode, 0, p_insp.stderr)
+        insp_data = json.loads(p_insp.stdout)["data"]
+        self.assertEqual(insp_data["resolved_file"], real_fname)
+        self.assertEqual(insp_data["rows"][1]["cells"]["B"], -12.34)
+
+        # 2. read_xlsx.py resolves Chinese smart quotes & returns resolved_file
+        p_read = _run_cli(
+            "read_xlsx.py",
+            [ascii_fname, "--summary"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_read.returncode, 0, p_read.stderr)
+        read_data = json.loads(p_read.stdout)
+        self.assertEqual(read_data["resolved_file"], real_fname)
+        self.assertEqual(read_data["file"], real_fname)
+
+        # 3. run_py.py -c works and `from inspect_xlsx import inspect_xlsx` alias works
+        p_inline = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                str(SCRIPTS_DIR / "run_py.py"),
+                "-c",
+                (
+                    "import json, sys; "
+                    "from inspect_xlsx import inspect_xlsx; "
+                    "res = inspect_xlsx(sys.argv[1], mode='summary'); "
+                    "print(json.dumps({'file': res['file'], 'resolved': res['resolved_file']}, ensure_ascii=False))"
+                ),
+                ascii_fname,
+            ],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_inline.returncode, 0, p_inline.stderr)
+        inline_out = json.loads(p_inline.stdout.strip())
+        self.assertEqual(inline_out, {"file": real_fname, "resolved": real_fname})
+
+        # 4. run_py.py maps /tmp/explore_table2.py -> <cwd>/tmp/explore_table2.py and scans .tmp/
+        tmp_dir = self.work / "tmp"
+        tmp_dir.mkdir(exist_ok=True)
+        (tmp_dir / "explore_table2.py").write_text(
+            "import json, pathlib; print(json.dumps({'ran': pathlib.Path(__file__).name}))\n",
+            encoding="utf-8",
+        )
+        p_vtmp = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "/tmp/explore_table2.py"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_vtmp.returncode, 0, p_vtmp.stderr)
+        self.assertEqual(json.loads(p_vtmp.stdout.strip()), {"ran": "explore_table2.py"})
+
+        dot_tmp = self.work / ".tmp"
+        dot_tmp.mkdir(exist_ok=True)
+        (dot_tmp / "nested_probe.py").write_text(
+            "import json; print(json.dumps({'ok': True}))\n",
+            encoding="utf-8",
+        )
+        p_dtmp = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "/agent-workspace/sess9/tmp/nested_probe.py"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_dtmp.returncode, 0, p_dtmp.stderr)
+        self.assertEqual(json.loads(p_dtmp.stdout.strip()), {"ok": True})
+
+        # 5. OS/env tempdir fallback works while non-temp outside paths stay blocked
+        env_tmp = self.work.parent / f"{self.work.name}_ostmp"
+        env_tmp.mkdir(exist_ok=True)
+        self.addCleanup(lambda: shutil.rmtree(env_tmp, ignore_errors=True))
+        (env_tmp / "os_only_probe.py").write_text(
+            "import json; print(json.dumps({'os_temp': True}))\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["TMPDIR"] = str(env_tmp)
+        env["TEMP"] = str(env_tmp)
+        env["TMP"] = str(env_tmp)
+        p_ostmp = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "/tmp/os_only_probe.py"],
+            cwd=str(self.work),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_ostmp.returncode, 0, p_ostmp.stderr)
+        self.assertEqual(json.loads(p_ostmp.stdout.strip()), {"os_temp": True})
+
+        p_outside = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "/etc/outside_nope.py"],
+            cwd=str(self.work),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_outside.returncode, 2)
 
 
 if __name__ == "__main__":

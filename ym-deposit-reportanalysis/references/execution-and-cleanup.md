@@ -1,6 +1,6 @@
 # 确定性流程、清理机制与工具调用故障排查
 
-路径定位与任务目录边界统一遵守 [SKILL.md#执行环境约束与首步自检](../SKILL.md#执行环境约束与首步自检)；`<skill-root>` 必须替换为宿主实际读取 `SKILL.md` 的真实目录路径（如 `.skills/ym-deposit-reportanalysis`，严禁原样传入 `<skill-root>` 或改写 `.skills` 为 `skills`），所有文件参数（尤其含空格与括号如 `"./图表 1 (4).xlsx"`）一律用双引号包裹；严禁回退 `python3` / 系统 Python、私自执行 `pip`，或直接用 `python -c "import openpyxl/pandas..."` 绕过沙箱引导。自定义 `./` 脚本统一通过 `<skill-root>/scripts/run_py.py` 执行（禁止在 `./` 脚本里裸写 `from _bootstrap import bootstrap`）。
+路径定位与任务目录边界统一遵守 [SKILL.md#执行环境约束与首步自检](../SKILL.md#执行环境约束与首步自检)；`<skill-root>` 必须替换为宿主实际读取 `SKILL.md` 的真实目录路径（如 `.skills/ym-deposit-reportanalysis`，严禁原样传入 `<skill-root>` 或改写 `.skills` 为 `skills`），所有文件参数（尤其含空格、括号与中文弯引号 `“”` 的文件名，须先 `ls` 核对原名）一律用双引号包裹；严禁回退 `python3` / 系统 Python、私自执行 `pip`，或绕过 `run_py.py` 直接裸调 `python -c "import openpyxl/pandas..."`。短探查请用 `run_py.py -c "..."`，自定义 `./` 或 `./tmp/` 脚本统一通过 `<skill-root>/scripts/run_py.py` 执行（自动探测 `./`、`./tmp/`、映射 `/tmp/` 与临时目录路径，脚本内禁止裸写 `from _bootstrap import bootstrap`）。
 
 ---
 

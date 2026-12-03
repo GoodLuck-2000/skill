@@ -1374,6 +1374,70 @@ def reject_windows_or_parent_path(path_arg: str | Path, label: str = "file") -> 
     return Path(raw)
 
 
+_PUNCTUATION_TRANSLATION = str.maketrans({
+    "“": '"',
+    "”": '"',
+    "‘": "'",
+    "’": "'",
+    "（": "(",
+    "）": ")",
+    "【": "[",
+    "】": "]",
+    "［": "[",
+    "］": "]",
+    "｛": "{",
+    "｝": "}",
+    "，": ",",
+    "：": ":",
+    "；": ";",
+    "！": "!",
+    "？": "?",
+    "—": "-",
+    "–": "-",
+    "\u3000": " ",
+    "\u00a0": " ",
+})
+
+
+def normalize_punctuation_name(name: str) -> str:
+    """Normalize Chinese/full-width punctuation in filenames and sheet names to ASCII equivalents."""
+    return name.translate(_PUNCTUATION_TRANSLATION)
+
+
+def resolve_task_input_path(path_arg: str | Path, label: str = "file") -> tuple[Path, str | None]:
+    """Resolve task-local input path, handling virtual leading '/' and Chinese/ASCII punctuation mismatches."""
+    path = reject_windows_or_parent_path(path_arg, label)
+    raw = os.fspath(path_arg).strip()
+    if not path.is_absolute() and path.is_file():
+        return path, None
+
+    cwd = Path.cwd().resolve()
+    candidate = Path(raw.lstrip("/")) if raw.startswith("/") else path
+    if ".." not in candidate.parts:
+        direct = (cwd / candidate).resolve()
+        if direct.is_relative_to(cwd) and direct.is_file():
+            rel = direct.relative_to(cwd)
+            return rel, rel.as_posix()
+
+        search_dir = (cwd / candidate.parent).resolve()
+        if search_dir.is_dir() and search_dir.is_relative_to(cwd) and candidate.name:
+            target_norm = normalize_punctuation_name(candidate.name)
+            matches = [
+                entry
+                for entry in sorted(search_dir.iterdir(), key=lambda p: p.name)
+                if entry.is_file() and normalize_punctuation_name(entry.name) == target_norm
+            ]
+            if len(matches) == 1:
+                rel = matches[0].resolve().relative_to(cwd)
+                return rel, rel.as_posix()
+            if len(matches) > 1:
+                raise ValueError(
+                    f"Ambiguous {label} path {raw!r}; multiple matching files: {[m.name for m in matches]}"
+                )
+
+    return path, None
+
+
 def coerce_tabular_cell(raw: object) -> object:
     """Convert non-leading-zero numeric strings to int/float without rounding; keep codes/formulas as str."""
     if not isinstance(raw, str):

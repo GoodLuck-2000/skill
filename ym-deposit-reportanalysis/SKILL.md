@@ -64,9 +64,10 @@ description: >-
 
 ### 第 3 步：按存款统计业务规则做 Python 精确核算（严禁心算）
 - **精准映射与防重**：按**机构代码**或经校验的**名称 + 日期 + 指标 + 币种 + 范围**匹配，绝不按固定行号拼接，绝不把上级合计与下级明细重复相加。
-- **自定义脚本统一经 `run_py.py` 执行**：严禁在当前目录 `./` 编写的脚本（如 `./extract_cohort_data.py`）中裸写 `from _bootstrap import bootstrap`（`./` 目录没有 `_bootstrap.py`），也严禁直接裸导 `openpyxl`/`pandas`（沙箱禁止 `os.uname()` 会报权限错误）。统一按下方写法运行自定义脚本，`run_py.py` 会自动注入 `<skill-root>/scripts` 路径与沙箱引导，脚本内直接 `import openpyxl, pandas, deposit_calc, xlsx_delivery` 即可：
+- **自定义脚本统一经 `run_py.py` 执行**：严禁在当前目录 `./` 或 `./tmp/` 编写的脚本中裸写 `from _bootstrap import bootstrap`（任务目录没有 `_bootstrap.py`），也严禁不经过 `run_py.py` 直接裸调 `python -c "import openpyxl/pandas..."`（沙箱禁止 `os.uname()` 会报权限错误）。临时探查优先用 `run_py.py -c "..."` 内联执行，或将脚本写入 `./tmp/_explore.py` 后交给 `run_py.py` 运行（`run_py.py` 会自动注入 `<skill-root>/scripts`、执行沙箱引导，并自动探测 `./`、`./tmp/`、映射 `/tmp/` 与临时目录中的脚本路径）；脚本内直接 `import openpyxl, pandas, deposit_calc, xlsx_delivery` 或 `from inspect_xlsx import inspect_file` 即可（亦兼容 `inspect_xlsx` 别名）。遇含中文弯引号 `“”`/括号的文件名须先 `ls` 确认原名，严禁擅自改写为半角直引号 `"`：
   ```sh
-  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./extract_cohort_data.py"
+  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" -c "import openpyxl; print('ok')"
+  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./tmp/extract_cohort_data.py"
   ```
 - **程序化口径核算 (`deposit_calc.py`)**：通过 CLI 或在自定义脚本中导入 `deposit_calc` 执行标准化计算与勾稽校验：
   - **时期锚点**：`compare_periods` 区分同比、季末环比（3/6/9/12 月比上季末）与非季末环比，以及“较上月/上月末”固定锚点（红字网点较上月、存款稳定度分母）。

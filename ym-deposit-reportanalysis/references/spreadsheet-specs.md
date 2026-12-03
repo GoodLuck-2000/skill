@@ -12,7 +12,7 @@
 "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/inspect_xlsx.py" --file "./原件.xlsx" --range "A1:H30" --unmerge-fill
 ```
 
-- `--file <path>`（也支持位置参数，必填，除非传 `--check`）：支持 `.xlsx`、`.xlsm`、`.xltx`、`.csv`、`.tsv`、`.xls`（`.csv`/`.tsv` 依次按 `utf-8-sig` → `gb18030` → `gbk` 与 UTF-16 BOM 解码；`.xls` 自动嗅探 HTML 表格 / XML 2003 / 文本表，二进制 CFB `.xls` 做可选 `xlrd` 兼容）。
+- `--file <path>`（也支持位置参数，必填，除非传 `--check`）：支持 `.xlsx`、`.xlsm`、`.xltx`、`.csv`、`.tsv`、`.xls`（`.csv`/`.tsv` 依次按 `utf-8-sig` → `gb18030` → `gbk` 与 UTF-16 BOM 解码；`.xls` 自动嗅探 HTML 表格 / XML 2003 / 文本表，二进制 CFB `.xls` 做可选 `xlrd` 兼容）。若传入名称因中文弯引号 `“”`/全角括号等标点与 `./` 实际文件名略有偏差且目录下唯一命中，会自动按真实文件读取并在返回 JSON 中附带 `resolved_file` 提示。
 - `--mode <summary|slice>`：未传 `--range`/`--rows`/`--cols`/`--max-rows` 时默认 `summary`，传了区间参数时自动切为 `slice`。`summary` 返回所有 Sheet 名、`max_row`、`max_col`、合并单元格（最多 50 条及总数）、`has_formulas` 及前 5 行非空预览；`slice` 返回带行号与列字母的二维切片，`datetime`/`date` 自动转为 `YYYY-MM-DD`。
 - `--range <ref>` / `--rows <START:END>` / `--cols <A:Z>` / `--max-rows <N>`：支持如 `A1:Z30` 或 `'Sheet 1'!A1:Z30` 的范围简写。若读取表过大需要全表提取，请分块切片或用 `run_py.py` 运行自定义脚本处理。
 - `--unmerge-fill`：开启后在切片时自动将合并单元格的值向右下填充（`ffill`），消除 `None`，确保多级合并表头与纵向分类合并行准确对齐。
@@ -97,9 +97,10 @@ JSON
 
 ## 5. 自定义 Python 脚本执行 (`run_py.py`) 与交付 API (`xlsx_delivery` / `run_xlsx_task.py`)
 
-- **统一执行自定义脚本 (`scripts/run_py.py`)**：在 `./` 下编写的自定义分析/抽数/填表脚本（如 `./extract_cohort_data.py`），**禁止裸写 `from _bootstrap import bootstrap`**（`./` 没有 `_bootstrap.py`），也不要直接裸调 `.venv/bin/python -I -B ./脚本.py`。统一经 `run_py.py` 启动，自动注入 `<skill-root>/scripts` 到 `sys.path` 并完成 `os.uname()` 沙箱引导：
+- **统一执行自定义脚本 (`scripts/run_py.py`)**：支持运行 `./`、`./tmp/` 下自定义脚本（自动探测 `./`、`./tmp/`、`.tmp/`、`temp/`、虚拟根目录映射 `/tmp/...` 与系统临时目录的真实完整路径）以及 `-c` 内联代码；**禁止裸写 `from _bootstrap import bootstrap`**，也不要直接裸调 `.venv/bin/python -I -B -c` 绕过 `run_py.py`。脚本内若需调用探查函数请使用 `from inspect_xlsx import inspect_file`（亦兼容 `inspect_xlsx` 别名）：
   ```sh
-  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./extract_cohort_data.py"
+  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" -c "import inspect_xlsx; print(inspect_xlsx.inspect_file('./原件.xlsx')['sheet_names'])"
+  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./tmp/extract_cohort_data.py"
   ```
 - 复杂脚本严禁直接 `wb.save("最终.xlsx")` 或 `df.to_excel()`，须调用：
   - `xlsx_delivery.save_workbook_delivery(wb, "最终.xlsx", protected_inputs=[...], source_path=...)`

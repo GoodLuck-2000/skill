@@ -26,7 +26,13 @@ from _bootstrap import DependencyError, bootstrap, require_package
 bootstrap()
 
 from office.runtime import check_runtime
-from xlsx_delivery import EXCEL_SUFFIXES, TABULAR_SUFFIXES, inspect_ooxml_features, reject_windows_or_parent_path
+from xlsx_delivery import (
+    EXCEL_SUFFIXES,
+    TABULAR_SUFFIXES,
+    inspect_ooxml_features,
+    normalize_punctuation_name,
+    resolve_task_input_path,
+)
 
 CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 UNSUPPORTED_WPS_SUFFIXES = {".wps", ".et", ".ett"}
@@ -134,6 +140,10 @@ def _resolve_sheet_name(sheet_names: list[str], requested: str | None) -> str:
     for name in sheet_names:
         if name.strip() == stripped:
             return name
+    target_norm = normalize_punctuation_name(stripped)
+    norm_matches = [name for name in sheet_names if normalize_punctuation_name(name.strip()) == target_norm]
+    if len(norm_matches) == 1:
+        return norm_matches[0]
     raise ValueError(f"Worksheet not found: {requested!r}; available sheets: {sheet_names}")
 
 
@@ -1031,7 +1041,7 @@ def inspect_file(
     unmerge_fill: bool = False,
     max_cell_len: int = 100,
 ) -> dict:
-    path = reject_windows_or_parent_path(file_path, "--file")
+    path, resolved_file = resolve_task_input_path(file_path, "--file")
     if not path.is_file():
         raise ValueError(f"Input file not found or not a regular file: {file_path}")
     suffix = path.suffix.lower()
@@ -1039,8 +1049,9 @@ def inspect_file(
         raise ValueError(
             "不支持读取 WPS 格式：.wps 使用 wps skill，.et/.ett 使用 et skill"
         )
+
     if suffix == ".xls":
-        return _inspect_xls(
+        result = _inspect_xls(
             path,
             mode=mode,
             sheet_name=sheet,
@@ -1049,30 +1060,40 @@ def inspect_file(
             unmerge_fill=unmerge_fill,
             max_cell_len=max_cell_len,
         )
-    with path.open("rb") as fh:
-        if fh.read(8) == CFB_SIGNATURE:
-            raise ValueError(
-                "输入文件为 CFB 二进制容器（非原生 OOXML）；若为旧版 .xls 请使用 .xls 扩展名，若为加密文件请先解密，若为 WPS/ET 请交给对应技能处理"
+    else:
+        with path.open("rb") as fh:
+            if fh.read(8) == CFB_SIGNATURE:
+                raise ValueError(
+                    "输入文件为 CFB 二进制容器（非原生 OOXML）；若为旧版 .xls 请使用 .xls 扩展名，若为加密文件请先解密，若为 WPS/ET 请交给对应技能处理"
+                )
+        if suffix in TABULAR_SUFFIXES:
+            result = _inspect_csv(
+                path,
+                mode=mode,
+                rows_spec=rows,
+                cols_spec=cols,
+                max_cell_len=max_cell_len,
             )
-    if suffix in TABULAR_SUFFIXES:
-        return _inspect_csv(
-            path,
-            mode=mode,
-            rows_spec=rows,
-            cols_spec=cols,
-            max_cell_len=max_cell_len,
-        )
-    if suffix in EXCEL_SUFFIXES:
-        return _inspect_excel(
-            path,
-            mode=mode,
-            sheet_name=sheet,
-            rows_spec=rows,
-            cols_spec=cols,
-            unmerge_fill=unmerge_fill,
-            max_cell_len=max_cell_len,
-        )
-    raise ValueError(f"Unsupported file format: {suffix}")
+        elif suffix in EXCEL_SUFFIXES:
+            result = _inspect_excel(
+                path,
+                mode=mode,
+                sheet_name=sheet,
+                rows_spec=rows,
+                cols_spec=cols,
+                unmerge_fill=unmerge_fill,
+                max_cell_len=max_cell_len,
+            )
+        else:
+            raise ValueError(f"Unsupported file format: {suffix}")
+
+    if resolved_file:
+        result["resolved_file"] = resolved_file
+    return result
+
+
+# Compatibility alias for callers writing `from inspect_xlsx import inspect_xlsx`
+inspect_xlsx = inspect_file
 
 
 def _parse_range_arg(range_spec: str) -> tuple[str | None, str | None, str | None]:

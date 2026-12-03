@@ -27,7 +27,7 @@ bootstrap()
 
 from archive_delivery import finalize_delivery, validate_delivery_output, validate_input_path
 from office.runtime import check_runtime
-from xlsx_delivery import EXCEL_SUFFIXES, TABULAR_SUFFIXES, inspect_ooxml_features
+from xlsx_delivery import EXCEL_SUFFIXES, TABULAR_SUFFIXES, inspect_ooxml_features, resolve_task_input_path
 
 CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 UNSUPPORTED_WPS_SUFFIXES = {".wps", ".et", ".ett"}
@@ -513,6 +513,8 @@ def _read_tabular(path: Path, *, summary: bool = False, max_rows: int = 100, off
 
 def _render_text(data: dict) -> str:
     lines = [f"# {data.get('file')} ({data.get('format')})"]
+    if data.get("resolved_file"):
+        lines.append(f"# resolved_file: {data['resolved_file']}")
     if "sheets" in data:
         if data.get("has_drawings_shapes") or data.get("has_slicers"):
             lines.append(
@@ -578,6 +580,7 @@ def main(argv=None) -> int:
         parser.error("--delivery requires -o")
 
     try:
+        args.input, resolved_file = resolve_task_input_path(args.input, "input")
         _check_native_input(args.input)
         validate_input_path(args.input)
         suffix = args.input.suffix.lower()
@@ -601,6 +604,8 @@ def main(argv=None) -> int:
                 offset=args.offset,
                 include_styles=args.include_styles,
             )
+        if resolved_file:
+            data["resolved_file"] = resolved_file
 
         text = (
             _render_text(data)

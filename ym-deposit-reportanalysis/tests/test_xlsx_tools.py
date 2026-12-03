@@ -461,6 +461,80 @@ class XlsxV2ToolsTests(unittest.TestCase):
         self.assertEqual(p_u16.returncode, 0, p_u16.stderr)
         self.assertEqual(json.loads(p_u16.stdout)["data"]["encoding"], "utf-16")
 
+    def test_8_inspect_range_read_chartsheet_and_run_py_runner(self):
+        # 1. inspect_xlsx.py --range + spaces/parens filename + --max-output-chars + read_xlsx.py chartsheet
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Sheet 1"
+        ws["A1"], ws["B1"], ws["C1"] = "机构", "余额", "增量"
+        ws["A2"], ws["B2"], ws["C2"] = "一分行", 100.5, 12.3
+        wb.create_chartsheet("图表 1")
+        fname = "图表 1 (4).xlsx"
+        wb.save(self.work / fname)
+        wb.close()
+
+        p_rng = _run_cli(
+            "inspect_xlsx.py",
+            ["--file", f"./{fname}", "--range", "'Sheet 1'!A1:B2"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_rng.returncode, 0, p_rng.stderr)
+        res_rng = json.loads(p_rng.stdout)
+        self.assertEqual(res_rng["data"]["sheet"], "Sheet 1")
+        self.assertEqual(res_rng["data"]["columns"], ["A", "B"])
+        self.assertEqual(len(res_rng["data"]["rows"]), 2)
+
+        p_limit = _run_cli(
+            "inspect_xlsx.py",
+            ["--file", f"./{fname}", "--range", "A1:C2", "--max-output-chars", "20"],
+            cwd=self.work,
+        )
+        self.assertNotEqual(p_limit.returncode, 0)
+        self.assertIn("--max-output-chars=20", json.loads(p_limit.stdout)["message"])
+
+        p_read = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "read_xlsx.py"), f"./{fname}", "--summary"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_read.returncode, 0, p_read.stderr)
+        read_data = json.loads(p_read.stdout)
+        self.assertEqual(read_data["sheets"][1]["sheet_type"], "chartsheet")
+
+        # 2. run_py.py allows custom ./extract_cohort_data.py to import _bootstrap, deposit_calc, openpyxl under -I -B
+        custom_py = self.work / "extract_cohort_data.py"
+        custom_py.write_text(
+            "import json, sys\n"
+            "from _bootstrap import bootstrap; bootstrap()\n"
+            "import openpyxl, deposit_calc\n"
+            "wb = openpyxl.load_workbook(sys.argv[1], data_only=True)\n"
+            "ws = wb['Sheet 1']\n"
+            "res = deposit_calc.yoy_increment(ws['B2'].value, 80.5)\n"
+            "print(json.dumps({'cell': ws['A2'].value, 'delta': res['delta'], 'arg2': sys.argv[2]}, ensure_ascii=False))\n",
+            encoding="utf-8",
+        )
+        p_run = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "./extract_cohort_data.py", fname, "extra"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_run.returncode, 0, p_run.stderr)
+        out_json = json.loads(p_run.stdout.strip())
+        self.assertEqual(out_json, {"cell": "一分行", "delta": 20.0, "arg2": "extra"})
+
+        p_bad = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "../escape.py"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_bad.returncode, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

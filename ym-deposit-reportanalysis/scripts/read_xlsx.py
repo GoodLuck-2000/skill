@@ -6,12 +6,15 @@ import argparse
 import csv
 import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
 import stat
 import sys
 import tempfile
+import zipfile
+from xml.etree import ElementTree as ET
 
 if __package__ in (None, ""):
     _scripts_dir = str(Path(__file__).resolve().parent)
@@ -93,6 +96,222 @@ def _color_hex(color_obj) -> str | None:
     return None
 
 
+_CELL_COORD_RE = re.compile(r"^([A-Za-z]+)(\d+)$")
+
+
+def _col_to_index(col_str: str) -> int:
+    idx = 0
+    for ch in col_str.upper():
+        if "A" <= ch <= "Z":
+            idx = idx * 26 + (ord(ch) - ord("A") + 1)
+    return idx
+
+
+def _parse_range_bounds(range_spec: str) -> tuple[int, int, int, int]:
+    ref = range_spec.split("!", 1)[-1].strip().replace("$", "")
+    parts = [p.strip() for p in ref.split(":")]
+    m1 = _CELL_COORD_RE.match(parts[0])
+    m2 = _CELL_COORD_RE.match(parts[-1])
+    if not m1 or not m2:
+        raise ValueError(f"Invalid --range specification: {range_spec!r}")
+    return int(m1.group(2)), _col_to_index(m1.group(1)), int(m2.group(2)), _col_to_index(m2.group(1))
+
+
+def _read_excel_xml_fallback(
+    path: Path,
+    features: dict,
+    *,
+    summary: bool = False,
+    sheet_name: str | None = None,
+    cell_range: str | None = None,
+    max_rows: int = 100,
+    offset: int = 0,
+) -> dict:
+    """Stdlib OOXML fallback when openpyxl cannot load chartsheets or quirky styles."""
+    with zipfile.ZipFile(path, "r") as zf:
+        norm_to_raw = {n.replace("\\", "/").lstrip("./").lower(): n for n in zf.namelist()}
+
+        shared_strings: list[str] = []
+        if "xl/sharedstrings.xml" in norm_to_raw:
+            sst_root = ET.fromstring(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
+            for si in sst_root:
+                if si.tag.rsplit("}", 1)[-1] == "si":
+                    parts: list[str] = []
+                    for child in si:
+                        ctag = child.tag.rsplit("}", 1)[-1]
+                        if ctag == "rPh":
+                            continue
+                        if ctag == "t":
+                            parts.append(child.text or "")
+                        elif ctag == "r":
+                            for sub in child:
+                                if sub.tag.rsplit("}", 1)[-1] == "t":
+                                    parts.append(sub.text or "")
+                    shared_strings.append("".join(parts))
+
+        rels_map: dict[str, str] = {}
+        if "xl/_rels/workbook.xml.rels" in norm_to_raw:
+            rels_root = ET.fromstring(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
+            for rel in rels_root:
+                rid = rel.get("Id")
+                tgt = (rel.get("Target") or "").replace("\\", "/").lstrip("/")
+                if rid and tgt:
+                    if not tgt.startswith("xl/"):
+                        tgt = f"xl/{tgt}"
+                    rels_map[rid] = tgt.lower()
+
+        wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
+        sheet_entries: list[tuple[str, str | None]] = []
+        defined_names: list[str] = []
+        for elem in wb_root.iter():
+            tag = elem.tag.rsplit("}", 1)[-1]
+            if tag == "sheet":
+                sname = elem.get("name", "")
+                rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "id"), None)
+                sheet_entries.append((sname, rels_map.get(rid or "")))
+            elif tag == "definedName" and elem.get("name"):
+                defined_names.append(elem.get("name", ""))
+
+        all_sheet_names = [s for s, _ in sheet_entries]
+        if sheet_name and sheet_name not in all_sheet_names:
+            raise ValueError(f"Worksheet not found: {sheet_name!r}")
+        selected = [(s, t) for s, t in sheet_entries if (not sheet_name or s == sheet_name)]
+
+        sheets_out = []
+        total_formulas = 0
+        uncached_formulas = 0
+        error_cells: list[str] = []
+
+        for idx, (sname, tgt_norm) in enumerate(selected, start=1):
+            if not tgt_norm or tgt_norm not in norm_to_raw:
+                guess = f"xl/worksheets/sheet{idx}.xml"
+                tgt_norm = guess if guess in norm_to_raw else None
+            if tgt_norm and "chartsheet" in tgt_norm:
+                sheets_out.append({
+                    "name": sname,
+                    "sheet_type": "chartsheet",
+                    "max_row": 0,
+                    "max_column": 0,
+                    "formula_count": 0,
+                    "uncached_formula_count": 0,
+                    "merged_ranges": [],
+                    "chart_count": 0,
+                })
+                continue
+
+            merges: list[str] = []
+            rows_map: dict[int, list[tuple[int, dict]]] = {}
+            max_r = 0
+            max_c = 0
+            sheet_formulas = 0
+            sheet_uncached = 0
+
+            if tgt_norm and tgt_norm in norm_to_raw:
+                ws_root = ET.fromstring(zf.read(norm_to_raw[tgt_norm]))
+                for elem in ws_root.iter():
+                    tag = elem.tag.rsplit("}", 1)[-1]
+                    if tag == "mergeCell" and elem.get("ref"):
+                        merges.append(elem.get("ref", ""))
+                    elif tag == "c":
+                        coord = elem.get("r", "")
+                        m = _CELL_COORD_RE.match(coord)
+                        if not m:
+                            continue
+                        c_idx = _col_to_index(m.group(1))
+                        r_idx = int(m.group(2))
+                        ctype = elem.get("t", "")
+                        f_el = v_el = is_el = None
+                        for child in elem:
+                            ctag = child.tag.rsplit("}", 1)[-1]
+                            if ctag == "f":
+                                f_el = child
+                            elif ctag == "v":
+                                v_el = child
+                            elif ctag == "is":
+                                is_el = child
+                        formula = ("=" + f_el.text) if (f_el is not None and f_el.text) else None
+                        v_val: object = None
+                        if ctype == "s" and v_el is not None and v_el.text is not None:
+                            try:
+                                v_val = shared_strings[int(v_el.text)]
+                            except (ValueError, IndexError):
+                                v_val = v_el.text
+                        elif ctype == "inlineStr" and is_el is not None:
+                            v_val = "".join(el.text or "" for el in is_el.iter() if el.tag.rsplit("}", 1)[-1] == "t")
+                        elif ctype == "b" and v_el is not None and v_el.text is not None:
+                            v_val = v_el.text.strip() in ("1", "true", "True")
+                        elif v_el is not None and v_el.text is not None:
+                            raw_txt = v_el.text.strip()
+                            if ctype in ("str", "e"):
+                                v_val = raw_txt
+                            else:
+                                try:
+                                    num = int(raw_txt) if re.fullmatch(r"-?\d+", raw_txt) else float(raw_txt)
+                                    v_val = None if (isinstance(num, float) and (math.isnan(num) or math.isinf(num))) else num
+                                except ValueError:
+                                    v_val = raw_txt
+
+                        if formula is not None:
+                            sheet_formulas += 1
+                            if v_val is None:
+                                sheet_uncached += 1
+                            elif isinstance(v_val, str) and v_val.startswith("#"):
+                                error_cells.append(f"{sname}!{coord}:{v_val}")
+
+                        if formula is None and v_val is None:
+                            continue
+                        item: dict = {"coord": coord, "value": v_val}
+                        if formula is not None:
+                            item["formula"] = formula
+                        rows_map.setdefault(r_idx, []).append((c_idx, item))
+                        max_r = max(max_r, r_idx)
+                        max_c = max(max_c, c_idx)
+
+            total_formulas += sheet_formulas
+            uncached_formulas += sheet_uncached
+            sheet_entry: dict = {
+                "name": sname,
+                "max_row": max_r,
+                "max_column": max_c,
+                "formula_count": sheet_formulas,
+                "uncached_formula_count": sheet_uncached,
+                "merged_ranges": merges,
+                "chart_count": 0,
+            }
+            if not summary:
+                if cell_range:
+                    r1, c1, r2, c2 = _parse_range_bounds(cell_range)
+                else:
+                    r1, r2 = 1 + offset, min(max_r, offset + max_rows)
+                    c1, c2 = 1, max_c
+                cells_data = []
+                for r_i in range(r1, r2 + 1):
+                    row_items = [
+                        it for c_i, it in sorted(rows_map.get(r_i, []), key=lambda pair: pair[0])
+                        if c1 <= c_i <= c2
+                    ]
+                    if row_items:
+                        cells_data.append(row_items)
+                sheet_entry["rows_returned"] = len(cells_data)
+                sheet_entry["truncated"] = (not cell_range) and (max_r > offset + max_rows)
+                sheet_entry["rows"] = cells_data
+            sheets_out.append(sheet_entry)
+
+        return {
+            "format": "xlsx-summary" if summary else "xlsx-model",
+            "file": path.name,
+            "sheet_names": all_sheet_names,
+            "defined_names": defined_names,
+            "total_formulas": total_formulas,
+            "uncached_formula_count": uncached_formulas,
+            "error_cells": error_cells[:100],
+            "has_drawings_shapes": features["has_drawings_shapes"],
+            "has_slicers": features["has_slicers"],
+            "bad_defined_names": features["bad_defined_names"],
+            "sheets": sheets_out,
+        }
+
+
 def _read_excel(
     path: Path,
     *,
@@ -106,8 +325,25 @@ def _read_excel(
     openpyxl = require_package("openpyxl")
 
     features = inspect_ooxml_features(path)
-    wb_formulas = openpyxl.load_workbook(path, data_only=False, read_only=False)
-    wb_values = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    wb_formulas = None
+    wb_values = None
+    try:
+        wb_formulas = openpyxl.load_workbook(path, data_only=False, read_only=False)
+        wb_values = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    except Exception:
+        if wb_formulas is not None:
+            wb_formulas.close()
+        if wb_values is not None:
+            wb_values.close()
+        return _read_excel_xml_fallback(
+            path,
+            features,
+            summary=summary,
+            sheet_name=sheet_name,
+            cell_range=cell_range,
+            max_rows=max_rows,
+            offset=offset,
+        )
     try:
         target_sheets = [sheet_name] if sheet_name else list(wb_formulas.sheetnames)
         if sheet_name and sheet_name not in wb_formulas.sheetnames:
@@ -121,10 +357,24 @@ def _read_excel(
         for sname in target_sheets:
             ws_f = wb_formulas[sname]
             ws_v = wb_values[sname]
+            if not hasattr(ws_f, "merged_cells") or not hasattr(ws_f, "iter_rows"):
+                sheets_out.append({
+                    "name": sname,
+                    "sheet_type": "chartsheet",
+                    "max_row": 0,
+                    "max_column": 0,
+                    "formula_count": 0,
+                    "uncached_formula_count": 0,
+                    "merged_ranges": [],
+                    "chart_count": 0,
+                })
+                continue
             merges = [str(r) for r in ws_f.merged_cells.ranges]
             chart_count = len(getattr(ws_f, "_charts", []))
 
             cached_grid: dict[tuple[int, int], object] = {}
+            if hasattr(ws_v, "reset_dimensions"):
+                ws_v.reset_dimensions()
             for r_idx, row_vals in enumerate(ws_v.iter_rows(values_only=True), start=1):
                 for c_idx, val in enumerate(row_vals, start=1):
                     if val is not None:
@@ -360,7 +610,7 @@ def main(argv=None) -> int:
         if len(text) > args.max_output_chars and not args.output:
             raise ValueError(
                 f"Output ({len(text)} chars) exceeds --max-output-chars={args.max_output_chars}; "
-                "use --summary, --sheet, --range, or smaller --max-rows"
+                "use --summary, --sheet, --range, smaller --max-rows, or process the full table via run_py.py"
             )
 
         if args.output:

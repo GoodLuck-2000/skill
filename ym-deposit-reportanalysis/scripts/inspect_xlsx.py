@@ -1075,16 +1075,59 @@ def inspect_file(
     raise ValueError(f"Unsupported file format: {suffix}")
 
 
+def _parse_range_arg(range_spec: str) -> tuple[str | None, str | None, str | None]:
+    """Parse A1:Z30, 'Sheet 1'!A1:Z30, or B5 into (sheet, rows_spec, cols_spec)."""
+    raw = range_spec.strip()
+    sheet_part: str | None = None
+    ref = raw
+    if "!" in raw:
+        sp, ref = raw.split("!", 1)
+        sp = sp.strip()
+        if sp.startswith("'") and sp.endswith("'") and len(sp) >= 2:
+            sp = sp[1:-1].replace("''", "'")
+        sheet_part = sp or None
+    ref = ref.strip().replace("$", "")
+    parts = [p.strip() for p in ref.split(":")]
+    if len(parts) == 1:
+        m = _CELL_COORD_RE.match(parts[0])
+        if m:
+            col = m.group(1).upper()
+            row = m.group(2)
+            return sheet_part, row, col
+        if parts[0].isalpha():
+            return sheet_part, None, parts[0].upper()
+        if parts[0].isdigit():
+            return sheet_part, parts[0], None
+        raise ValueError(f"Invalid --range specification: {range_spec!r}")
+    if len(parts) == 2:
+        m1 = _CELL_COORD_RE.match(parts[0])
+        m2 = _CELL_COORD_RE.match(parts[1])
+        if m1 and m2:
+            c1, r1 = m1.group(1).upper(), int(m1.group(2))
+            c2, r2 = m2.group(1).upper(), int(m2.group(2))
+            if r2 < r1:
+                raise ValueError(f"Invalid --range row bounds: {range_spec!r}")
+            return sheet_part, f"{r1}:{r2}", f"{c1}:{c2}"
+        if parts[0].isalpha() and parts[1].isalpha():
+            return sheet_part, None, f"{parts[0].upper()}:{parts[1].upper()}"
+        if parts[0].isdigit() and parts[1].isdigit():
+            return sheet_part, f"{parts[0]}:{parts[1]}", None
+    raise ValueError(f"Invalid --range specification: {range_spec!r}")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file_pos", nargs="?", help="target .xlsx/.xlsm/.xltx/.csv/.tsv/.xls file path")
     parser.add_argument("--file", type=str, help="target .xlsx/.xlsm/.xltx/.csv/.tsv/.xls file path")
-    parser.add_argument("--mode", choices=("summary", "slice"), default="summary")
+    parser.add_argument("--mode", choices=("summary", "slice"), default=None)
     parser.add_argument("--sheet", help="target sheet name (defaults to first sheet)")
-    parser.add_argument("--rows", default="1:20", help="1-based inclusive row range, e.g. 1:20")
+    parser.add_argument("--rows", default=None, help="1-based inclusive row range, e.g. 1:20")
     parser.add_argument("--cols", help="column letter range, e.g. A:Z")
+    parser.add_argument("--range", dest="cell_range", help="Excel range alias such as A1:Z30 (implies slice mode)")
+    parser.add_argument("--max-rows", type=int, default=None, help="alias for --rows 1:N")
     parser.add_argument("--unmerge-fill", action="store_true", help="forward-fill merged cell values in slice mode")
     parser.add_argument("--max-cell-len", type=int, default=100, help="truncate single cell preview beyond N chars")
+    parser.add_argument("--max-output-chars", type=int, default=0, help="optional stdout JSON limit (0 = unlimited)")
     parser.add_argument("--check", action="store_true", help="run read-only runtime self-check")
 
     args = parser.parse_args(argv)
@@ -1107,16 +1150,47 @@ def main(argv=None) -> int:
         return _emit({"status": "error", "data": None, "message": "--file is required unless --check is passed"}, 2)
 
     try:
+        sheet = args.sheet
+        rows_spec = args.rows
+        cols_spec = args.cols
+        if args.cell_range:
+            r_sheet, r_rows, r_cols = _parse_range_arg(args.cell_range)
+            if sheet is None and r_sheet is not None:
+                sheet = r_sheet
+            if rows_spec is None and r_rows is not None:
+                rows_spec = r_rows
+            if cols_spec is None and r_cols is not None:
+                cols_spec = r_cols
+        if rows_spec is None and args.max_rows is not None:
+            if args.max_rows < 1:
+                raise ValueError("--max-rows must be >= 1")
+            rows_spec = f"1:{args.max_rows}"
+        mode = args.mode or (
+            "slice"
+            if (args.cell_range or args.rows is not None or args.cols is not None or args.max_rows is not None)
+            else "summary"
+        )
+        if rows_spec is None:
+            rows_spec = "1:20"
+
         data = inspect_file(
             target_file,
-            mode=args.mode,
-            sheet=args.sheet,
-            rows=args.rows,
-            cols=args.cols,
+            mode=mode,
+            sheet=sheet,
+            rows=rows_spec,
+            cols=cols_spec,
             unmerge_fill=args.unmerge_fill,
             max_cell_len=args.max_cell_len,
         )
-        return _emit({"status": "ok", "data": data, "message": "inspect ok"}, 0)
+        payload = {"status": "ok", "data": data, "message": "inspect ok"}
+        if args.max_output_chars and args.max_output_chars > 0:
+            encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            if len(encoded) > args.max_output_chars:
+                raise ValueError(
+                    f"Output ({len(encoded)} chars) exceeds --max-output-chars={args.max_output_chars}; "
+                    "narrow --rows/--cols/--range, use --mode summary, or process full tables via run_py.py"
+                )
+        return _emit(payload, 0)
     except DependencyError as exc:
         print(f"inspect_xlsx error: {exc}", file=sys.stderr)
         return _emit({"status": "error", "data": {"error_code": "DEPENDENCY_ERROR"}, "message": str(exc)}, 1)

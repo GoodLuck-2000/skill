@@ -4,17 +4,20 @@
 
 ## 1. 文件探查与复杂表头切片 (`scripts/inspect_xlsx.py`)
 
-> 严禁对上传文件调用 `read_file` 或传入带盘符/本地绝对路径；只取文件名在 `./` 下通过下方命令读取。
+> 严禁对上传文件调用 `read_file` 或传入带盘符/本地绝对路径；只取文件名在 `./` 下通过下方命令读取，**所有文件路径、Sheet 名与参数必须加双引号包裹**（防空格/括号语法报错）。
 
 ```sh
-"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/inspect_xlsx.py" --file ./原件.xlsx --mode summary
-"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/inspect_xlsx.py" --file ./原件.xlsx --mode slice --sheet Sheet1 --rows 1:30 --cols A:H --unmerge-fill
+"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/inspect_xlsx.py" --file "./原件.xlsx" --mode summary
+"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/inspect_xlsx.py" --file "./原件.xlsx" --mode slice --sheet "Sheet1" --rows 1:30 --cols A:H --unmerge-fill
+"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/inspect_xlsx.py" --file "./原件.xlsx" --range "A1:H30" --unmerge-fill
 ```
 
-- `--file <path>`（必填，除非传 `--check`）：支持 `.xlsx`、`.xlsm`、`.xltx`、`.csv`、`.tsv`（`.csv`/`.tsv` 依次按 `utf-8-sig` → `gb18030` → `gbk` 解码；`.xls` 做可选 `xlrd` 兼容）。
-- `--mode <summary|slice>`（默认 `summary`）：`summary` 返回所有 Sheet 名、`max_row`、`max_col`、合并单元格（最多 50 条及总数）、`has_formulas` 及前 5 行非空预览；`slice` 返回带行号与列字母的二维切片，`datetime`/`date` 自动转为 `YYYY-MM-DD`。
+- `--file <path>`（也支持位置参数，必填，除非传 `--check`）：支持 `.xlsx`、`.xlsm`、`.xltx`、`.csv`、`.tsv`、`.xls`（`.csv`/`.tsv` 依次按 `utf-8-sig` → `gb18030` → `gbk` 与 UTF-16 BOM 解码；`.xls` 自动嗅探 HTML 表格 / XML 2003 / 文本表，二进制 CFB `.xls` 做可选 `xlrd` 兼容）。
+- `--mode <summary|slice>`：未传 `--range`/`--rows`/`--cols`/`--max-rows` 时默认 `summary`，传了区间参数时自动切为 `slice`。`summary` 返回所有 Sheet 名、`max_row`、`max_col`、合并单元格（最多 50 条及总数）、`has_formulas` 及前 5 行非空预览；`slice` 返回带行号与列字母的二维切片，`datetime`/`date` 自动转为 `YYYY-MM-DD`。
+- `--range <ref>` / `--rows <START:END>` / `--cols <A:Z>` / `--max-rows <N>`：支持如 `A1:Z30` 或 `'Sheet 1'!A1:Z30` 的范围简写。若读取表过大需要全表提取，请分块切片或用 `run_py.py` 运行自定义脚本处理。
 - `--unmerge-fill`：开启后在切片时自动将合并单元格的值向右下填充（`ffill`），消除 `None`，确保多级合并表头与纵向分类合并行准确对齐。
 - `--max-cell-len <int>`（默认 `100`）：单格超长文本截断加 `...`。
+- `--max-output-chars <int>`（默认 `0` 不限）：若需要控制 JSON 输出字符上限可显式传入；另 `read_xlsx.py` 默认 `--max-output-chars=32000`，大表请加 `--summary`、`--range` 或更小的 `--max-rows`。
 
 ## 2. 从 0 到 1 规范渲染 (`scripts/render_xlsx.py`) 与自适应列宽 (`scripts/autofit_xlsx.py`)
 
@@ -92,8 +95,12 @@ JSON
 - 有 `soffice`/`libreoffice` 时隔离执行公式重算；缺失时在 JSON 中标记 `recalc_skipped: true` 并继续静态扫描（不崩溃）。
 - 扫描所有 Sheet 的 `#REF!`、`#DIV/0!`、`#VALUE!`、`#NAME?`、`#N/A`、`#NUM!`、`#NULL!`（返回 `sheet`、`cell`、`value`、`formula`），并在 `warnings` 中提示“数字存为文本”（自动排除带前导零编号如 `"00123"`）。
 
-## 5. 自定义 Python 脚本交付 API (`xlsx_delivery` / `run_xlsx_task.py`)
+## 5. 自定义 Python 脚本执行 (`run_py.py`) 与交付 API (`xlsx_delivery` / `run_xlsx_task.py`)
 
+- **统一执行自定义脚本 (`scripts/run_py.py`)**：在 `./` 下编写的自定义分析/抽数/填表脚本（如 `./extract_cohort_data.py`），**禁止裸写 `from _bootstrap import bootstrap`**（`./` 没有 `_bootstrap.py`），也不要直接裸调 `.venv/bin/python -I -B ./脚本.py`。统一经 `run_py.py` 启动，自动注入 `<skill-root>/scripts` 到 `sys.path` 并完成 `os.uname()` 沙箱引导：
+  ```sh
+  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./extract_cohort_data.py"
+  ```
 - 复杂脚本严禁直接 `wb.save("最终.xlsx")` 或 `df.to_excel()`，须调用：
   - `xlsx_delivery.save_workbook_delivery(wb, "最终.xlsx", protected_inputs=[...], source_path=...)`
   - `xlsx_delivery.save_dataframe_delivery(df_or_dict, "最终.xlsx", protected_inputs=[...])`

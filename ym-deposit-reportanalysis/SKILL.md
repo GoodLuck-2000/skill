@@ -23,7 +23,7 @@ description: >-
 
 4. **禁止绝对路径**：`/tmp`、`/workspace`、`/agent-workspace/...` 等均为只读挂载或与 `execute` 不互通；`write_file` 写到绝对路径的文件 `execute` 看不到。
 
-5. **文件必须亲眼验证**：生成后执行 `ls -la *.xlsx *.xlsm *.csv` 确认文件真实存在，才能 reply；reply 只返回相对文件名（如 `./示例报表.xlsx`），绝不返回绝对路径。
+5. **文件必须亲眼验证与参数加双引号**：文件名或工作表名常含空格和括号（如 `"./图表 1 (4).xlsx"`），所有 shell 命令中的文件路径、`--sheet` 名称及参数一律加双引号包裹；**严禁对 `.xlsx`/`.xlsm`/`.xltx`/`.xls`/`.csv`/`.tsv` 表格文件调用 `read_file`**。生成后执行 `ls -la *.xlsx *.xlsm *.csv` 确认文件真实存在，才能 reply；reply 只返回相对文件名（如 `./示例报表.xlsx`），绝不返回绝对路径。
 
 6. **长会话自愈**：多轮对话后若历史被压缩导致本技能指令缺失或记忆模糊，立即重新 `read_file` 本 `SKILL.md` 恢复指令后再继续。
 
@@ -59,12 +59,16 @@ description: >-
 - **区分文件角色**：明确上传文件中哪些是**待填充数据模板**，哪些是**业务数据源表**（台账、四行同业表、客群明细、定期到期表）。
 
 ### 第 2 步：先模板、后源文件双阶段探查（详规见 [references/deposit-xlsx-workflow.md](references/deposit-xlsx-workflow.md)）
-1. **探查模板**：用 `inspect_xlsx.py --mode summary` 与 `--mode slice --unmerge-fill` 展平多级合并表头；再用 `read_xlsx.py --include-styles` 识别**模板自带公式格（严禁覆盖）**、**合并区左上角锚点**、**金额单位**与**百分比存储尺度**（`0.00%` 存小数 `0.215`，`0.00` 配 `(%)` 存 `21.5`，防止 100 倍错位）。
-2. **探查数据源**：用 `inspect_xlsx.py --mode slice --unmerge-fill` 提取表头、单位、日期与机构行；含公式源表用 `read_xlsx.py` 核验公式与缓存值。
+1. **探查模板**：先用 `inspect_xlsx.py --file "./<模板文件名>" --mode summary` 查看工作表结构，再用 `--mode slice --rows 1:30 --cols A:Z --unmerge-fill`（或 `--range A1:Z30 --unmerge-fill`）展平多级合并表头；接着用 `read_xlsx.py "./<模板文件名>" --range A1:Z30 --include-styles` 识别**模板自带公式格（严禁覆盖）**、**合并区左上角锚点**、**金额单位**与**百分比存储尺度**（`0.00%` 存小数 `0.215`，`0.00` 配 `(%)` 存 `21.5`，防止 100 倍错位）。
+2. **探查数据源（避免超过 32K 输出上限）**：用 `inspect_xlsx.py --file "./<数据文件名>" --mode slice --rows 1:30 --unmerge-fill` 分块读取；若 `read_xlsx.py` 输出超过 `--max-output-chars=32000`，须缩小 `--range` / `--max-rows`，或直接用自定义脚本通过 `run_py.py` 读取处理全表（不要硬拉全表 stdout）。含公式源表用 `read_xlsx.py` 核验公式与缓存值。
 
 ### 第 3 步：按存款业务规则做 Python 精确核算（严禁心算）
 - **精准映射与防重**：按**机构代码**或经校验的**名称 + 日期 + 指标 + 币种 + 范围**匹配，绝不按固定行号拼接，绝不把上级合计与下级明细重复相加。
-- **程序化口径核算 (`deposit_calc.py`)**：通过 CLI 或 Python 导入 `<skill-root>/scripts/deposit_calc.py` 执行标准化计算与勾稽校验：
+- **自定义脚本统一经 `run_py.py` 执行**：严禁在当前目录 `./` 编写的脚本（如 `./extract_cohort_data.py`）中裸写 `from _bootstrap import bootstrap`（`./` 目录没有 `_bootstrap.py`），也严禁直接裸导 `openpyxl`/`pandas`（沙箱禁止 `os.uname()` 会报权限错误）。统一按下方写法运行自定义脚本，`run_py.py` 会自动注入 `<skill-root>/scripts` 路径与沙箱引导，脚本内直接 `import openpyxl, pandas, deposit_calc, xlsx_delivery` 即可：
+  ```sh
+  "<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./extract_cohort_data.py"
+  ```
+- **程序化口径核算 (`deposit_calc.py`)**：通过 CLI 或在自定义脚本中导入 `deposit_calc` 执行标准化计算与勾稽校验：
   - **时期锚点**：`compare_periods` 区分同比、季末环比（3/6/9/12 月比上季末）与非季末环比，以及“较上月/上月末”固定锚点（红字网点较上月、存款稳定度分母）。
   - **年增量同比与水平比例**：`yoy_increment` 严格执行 $B>0$ 算增长率 $(A-B)/B$、$B<0$ 只算金额、$B=0$ 增长率无定义；`level_ratio_to_growth` 仅在 $B>0$ 时将 $A/B$ 转换为增长率；写入 Excel 的公式必须加 `=IF(B3>0,...)` 保护以防 `#DIV/0!`。
   - **排名与比率变化**：`rank_change`（$\text{基期} - \text{当期}$，正进负退）；`share_ratio` 与 `pp_diff` 先各自求比率再求百分点差（避免重复乘 100）。

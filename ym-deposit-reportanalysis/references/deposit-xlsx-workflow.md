@@ -8,12 +8,13 @@
 
 收到用户上传的 `.xlsx` / `.xlsm` / `.xltx` / `.xls` / `.csv` / `.tsv` 文件后，严禁使用 `read_file` 查看文件内容，统一在 `./` 下按以下顺序探查：
 
-1. **先盘点全部文件结构 (`inspect_xlsx.py --mode summary`)**：
+1. **先盘点全部文件结构 (`inspect_xlsx.py --file "./<文件名>" --mode summary`)**：
+   - 所有含空格、中文或括号的文件名与工作表名一律用双引号包裹（如 `"./图表 1 (4).xlsx"`、`--sheet "Sheet1"`），严禁裸写路径。
    - 区分哪些文件是**待填目标模板**，哪些是**业务数据源表**（如全辖台账、四行同业表、客群明细表、定期到期表）。
    - 查看 `sheets` 列表、`max_row`/`max_col`、`has_formulas`、`merged_cells_total`、`has_drawings_shapes` 与 `has_slicers`（如存在形状/切片器，改表前须核对保护要求）。
 2. **模板深度检查 (`inspect_xlsx.py --mode slice --unmerge-fill` + `read_xlsx.py`)**：
-   - 用 `--unmerge-fill` 展平银行模板常见的多级合并表头（如一级“个人存款”、二级“时点余额 / 年增量 / 同比”），定位**标题行（含“单位：亿元/万元”）、表头行、机构代码/名称列、指标列与汇总行**。
-   - 对目标填报区调用 `read_xlsx.py <模板.xlsx> --range <范围> --include-styles`，确认三类关键信息：
+   - 用 `--mode slice --rows 1:30 --cols A:Z --unmerge-fill`（或 `--range A1:Z30 --unmerge-fill`）展平银行模板常见的多级合并表头（如一级“个人存款”、二级“时点余额 / 年增量 / 同比”），定位**标题行（含“单位：亿元/万元”）、表头行、机构代码/名称列、指标列与汇总行**。
+   - 对目标填报区调用 `read_xlsx.py "./<模板.xlsx>" --range A1:Z30 --include-styles`（大表分块传 `--range`/`--max-rows 30`，避免超过 32K stdout 上限），确认三类关键信息：
      - **公式格 vs 输入格**：记录已有 `formula` 字段的单元格（如合计行 `=SUM(...)`、模板预设占比公式）。**填充模板时严禁覆盖已有公式格**，仅向空白输入格写入基础数据或受保护公式。
      - **百分比存储尺度**：检查 `number_format`。若为 `0.00%` / `0.0%`，单元格须存入小数（`21.5%` 存为 `0.215`）；若为 `0.00` 且表头注明 `(%)` 或 `(个百分点)`，单元格须存百分数值（`21.5`），严禁出现 100 倍错位。
      - **合并区写入锚点**：若待填目标格落在合并区域内，必须写入左上角主单元格（`edit_xlsx.py` 已内置自动解析）。
@@ -59,8 +60,8 @@
 3. **复杂模板自定义 Python 脚本路径**：
    - 当模板涉及多 Sheet、跨数十家分行按代码对齐、或需同时读取多张源文件并向多个子表写入时：
      1. 先用 `cleanup_task.py plan` 登记临时脚本与暂存文件（见 [execution-and-cleanup.md](./execution-and-cleanup.md)）；
-     2. 在自定义 Python 脚本最顶部**先将 `<真实skill-root>/scripts` 加入 `sys.path` 并先调用 `from _bootstrap import bootstrap; bootstrap()`**（或最先 `import deposit_calc`），避免沙箱中直接导入 `openpyxl`/`numpy`/`pandas` 触发 `os.uname() PermissionError`；再用 `openpyxl.load_workbook("模板.xlsx", data_only=False)` 打开模板（`.xlsm` 加 `keep_vba=True`；**严禁保存 `data_only=True` 打开的工作簿**）；
-     3. 导入 `deposit_calc` 计算与校验口径，向非公式单元格（遇合并区写入左上角锚点）赋值并确保每个新增公式单独设置 `number_format`；
+     2. 在脚本中直接 `import openpyxl, pandas, deposit_calc, xlsx_delivery`（**不要在 `./` 下的自定义脚本里裸写 `from _bootstrap import bootstrap`**），并用 `"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/run_py.py" "./<脚本名>.py"` 运行——`run_py.py` 会自动配置 `sys.path` 并完成 `os.uname()` 沙箱引导；用 `openpyxl.load_workbook("模板.xlsx", data_only=False)` 打开模板（`.xlsm` 加 `keep_vba=True`；**严禁保存 `data_only=True` 打开的工作簿**）；
+     3. 用 `deposit_calc` 计算与校验口径，向非公式单元格（遇合并区写入左上角锚点）赋值并确保每个新增公式单独设置 `number_format`；
      4. 脚本末尾直接调用 `xlsx_delivery.save_workbook_delivery(wb, "成品.xlsx", protected_inputs=[...], source_path="模板.xlsx")`，自动完成 OOXML/形状切片器检查、公式重算、零错误门禁与强制归档。
 
 ### 场景 B：未提供模板，需新建存款统计表 / 辅助对照表

@@ -124,6 +124,5 @@ JSON
   - `share_ratio`（`part`, `total`）、`pp_diff`（`current_ratio`, `base_ratio`, `input_scale`: `"decimal"|"percent"`）
   - `red_branch_summary`（`branch_increments` 列表）、`branch_avg_increment`（`total_increment`, `branch_count`）
   - `deposit_deviation`（`month_end_balance`, `month_avg_balance`）、`deposit_stability`（`month`, `day10_increment`, `prev_month_end_increment`，含 1 月不算与 2 月环比不可得边界）
-  - `cohort_summary`（`new`, `retain`, `churn` 三类，计算三类合计与分母含流失类的户均）、`cohort_attribution`（`base`, `curr` 三类精确会计分解）
-  - `benchmark_scale_gap`（`benchmark_scale`, `target_scale`）
+  - `cohort_summary`（`new`, `retain`, `churn` 三类，计算三类合计与分母含流失类的户均）
 - **Python 导入附加函数**：除上述函数外，还提供 `red_branch_change(curr, prev)` 及 Excel 公式生成器 `excel_yoy_growth_formula`、`excel_level_ratio_growth_formula`、`excel_deviation_formula`、`excel_stability_formula`、`excel_cohort_avg_formula`。

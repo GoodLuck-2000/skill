@@ -1,8 +1,8 @@
 # Preinstalled runtime dependencies for XLSX creation, editing, reading, and validation.
 # Do not run pip install unless an import fails and host policy permits installation.
-openpyxl>=3.0.0
-pandas>=1.1.5
-markitdown>=0.0.1
+openpyxl>=3.0.7
+pandas>=2.3.3
+markitdown>=0.1.5
 defusedxml>=0.7.1
 # Optional for legacy binary .xls reading in inspect_xlsx.py:
 # xlrd>=1.2.0

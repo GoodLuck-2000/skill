@@ -1,6 +1,6 @@
 # 经营穿透指标与期间口径
 
-用于按模板准备进一步分析的数据，或对经营穿透专题做口径核验与分析。以下指标公式、比率变化方式、到期默认指标及 1 月例外均已明确，执行时不再重复追问这些口径。工程核算可直接调用 `<skill-root>/scripts/deposit_calc.py` 中的 `compare_periods`、`pp_diff`、`red_branch_summary`、`red_branch_change`、`branch_avg_increment`、`deposit_deviation` 与 `deposit_stability`（详见 [deposit-xlsx-workflow.md](./deposit-xlsx-workflow.md)）。
+用于按模板准备个人存款经营统计数据与口径核验。以下指标公式、比率变化方式、到期默认指标及 1 月例外均已明确，执行时不再重复追问这些口径。工程核算可直接调用 `<skill-root>/scripts/deposit_calc.py` 中的 `compare_periods`、`pp_diff`、`red_branch_summary`、`red_branch_change`、`branch_avg_increment`、`deposit_deviation` 与 `deposit_stability`（详见 [deposit-xlsx-workflow.md](./deposit-xlsx-workflow.md)）。
 
 ## 一、共同的期间与比率变化规则
 
@@ -21,9 +21,9 @@
 
 ## 二、七大经营穿透指标口径
 
-准备和核验以下统计字段，**不代表应在默认总体文字点评中自动全量展开**；应保留机构归属、城乡分类、可比网点集合、统计日期及原始分子分母，供用户选择后按需穿透。
+准备和核验以下统计字段时，应保留机构归属、城乡分类、可比网点集合、统计日期及原始分子分母，确保与原表和统计口径可追溯核验。
 
-| 穿透方向 | 核心分析内容 |
+| 统计方向 | 核心统计口径 |
 | --- | --- |
 | 县域与城市 | 各自余额、年增量等对应指标的同比及全辖占比变化，判断增长与结构变化来源 |
 | 省会城市或营业部 | 沿实际机构映射穿透，比较对应指标及贡献，避免用某营业部代表整个省会 |

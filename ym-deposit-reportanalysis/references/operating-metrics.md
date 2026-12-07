@@ -1,6 +1,6 @@
 # 经营穿透指标与期间口径
 
-用于按模板准备个人存款经营统计数据与口径核验。以下指标公式、比率变化方式、到期默认指标及 1 月例外均已明确，执行时不再重复追问这些口径。工程核算可直接调用 `<skill-root>/scripts/deposit_calc.py` 中的 `compare_periods`、`pp_diff`、`red_branch_summary`、`red_branch_change`、`branch_avg_increment`、`deposit_deviation` 与 `deposit_stability`（详见 [deposit-xlsx-workflow.md](./deposit-xlsx-workflow.md)）。
+用于按模板准备个人存款经营统计数据与口径核验。以下指标公式、比率变化方式、到期默认指标及 1 月例外均已明确，执行时不再重复追问这些口径。工程核算可直接调用 `.skills/ym-deposit-reportanalysis/scripts/deposit_calc.py` 中的 `compare_periods`、`pp_diff`、`red_branch_summary`、`red_branch_change`、`branch_avg_increment`、`deposit_deviation` 与 `deposit_stability`（详见 [deposit-xlsx-workflow.md](./deposit-xlsx-workflow.md)）。
 
 ## 一、共同的期间与比率变化规则
 

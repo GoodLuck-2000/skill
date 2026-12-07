@@ -662,6 +662,551 @@ class XlsxV2ToolsTests(unittest.TestCase):
         )
         self.assertEqual(p_outside.returncode, 2)
 
+    def test_10_read_xlsx_import_ws_max_col_stdin_and_open_fallback(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "明细“A”"
+        ws["A1"], ws["B1"], ws["C1"] = "支行", "余额", "增量"
+        ws["A2"], ws["B2"], ws["C2"] = "一分行", 100.0, -5.0
+        real_fname = "个人存款“双负”支行清单(20260831).xlsx"
+        wb.save(self.work / real_fname)
+        wb.close()
+
+        ascii_fname = './个人存款"双负"支行清单(20260831).xlsx'
+
+        # 1. `run_py.py -` executes stdin heredoc with quotes, read_xlsx alias, ws.max_col, and open() fallback
+        stdin_code = (
+            "import json\n"
+            "import openpyxl\n"
+            "from pathlib import Path\n"
+            "from read_xlsx import read_xlsx\n"
+            f"r = read_xlsx({ascii_fname!r}, sheet='明细\"A\"', summary=True)\n"
+            f"wb = openpyxl.load_workbook({ascii_fname!r}, data_only=True)\n"
+            "ws = wb.active\n"
+            f"wb_ro = openpyxl.load_workbook({ascii_fname!r}, read_only=True, data_only=True)\n"
+            "ws_ro = wb_ro.active\n"
+            f"with open({ascii_fname!r}, 'rb') as fh:\n"
+            "    sig1 = fh.read(2).decode('latin1')\n"
+            f"with Path({ascii_fname!r}).open('rb') as fh2:\n"
+            "    sig2 = fh2.read(2).decode('latin1')\n"
+            "d = {'row': ws.max_row, 'col': ws.max_col, 'ro_col': ws_ro.max_col}\n"
+            "msg = f\"{r['resolved_file']}: row={d['row']}, col={d['col']}, ro={d['ro_col']}\"\n"
+            "wb.close(); wb_ro.close()\n"
+            "print(json.dumps({'msg': msg, 'sig1': sig1, 'sig2': sig2}, ensure_ascii=False))\n"
+        )
+        p_stdin = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+            input=stdin_code,
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_stdin.returncode, 0, p_stdin.stderr)
+        stdin_out = json.loads(p_stdin.stdout.strip())
+        self.assertEqual(stdin_out["msg"], f"{real_fname}: row=2, col=3, ro=3")
+        self.assertEqual(stdin_out["sig1"], "PK")
+        self.assertEqual(stdin_out["sig2"], "PK")
+
+        # 2. Missing read still raises FileNotFoundError and write mode does not overwrite existing smart-quote file
+        check_safety = (
+            "import openpyxl\n"
+            "try:\n"
+            "    open('./really_missing_123.xlsx', 'rb')\n"
+            "    raise AssertionError('should have raised FileNotFoundError')\n"
+            "except FileNotFoundError:\n"
+            "    pass\n"
+            "print('safe')\n"
+        )
+        p_safe = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-c", check_safety],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_safe.returncode, 0, p_safe.stderr)
+        self.assertEqual(p_safe.stdout.strip(), "safe")
+
+        # 3. SyntaxError hints are context-aware (f-string backslash vs unclosed bracket)
+        p_syn = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-c", r'print(f"{d[\"row\"]}")'],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_syn.returncode, 1)
+        self.assertIn("SyntaxError", p_syn.stderr)
+        self.assertIn("Avoid backslash quote escapes", p_syn.stderr)
+
+        p_bracket = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-c", "x = [1, 2"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_bracket.returncode, 1)
+        self.assertIn("never closed", p_bracket.stderr)
+        self.assertIn("Unclosed bracket/quote", p_bracket.stderr)
+
+        # 4. recalc_audit defaults to lightweight static audit (skips LibreOffice), caps >15 text-number warnings, and emits verification_done=True
+        wb_warn = openpyxl.Workbook()
+        ws_warn = wb_warn.active
+        ws_warn["B1"] = "=1+2"
+        for idx in range(1, 21):
+            ws_warn[f"A{idx}"] = str(100 + idx)
+        wb_warn.save(self.work / "many_text_nums.xlsx")
+        wb_warn.close()
+
+        with mock.patch("recalc.recalc", side_effect=AssertionError("LibreOffice must not run by default")):
+            audit_rep = recalc_audit.audit_workbook(self.work / "many_text_nums.xlsx")
+        self.assertTrue(audit_rep["verification_done"])
+        self.assertTrue(audit_rep["recalc_skipped"])
+        detail_w = [w for w in audit_rep["warnings"] if isinstance(w, dict) and w.get("type") == "number_stored_as_text"]
+        summary_w = [w for w in audit_rep["warnings"] if isinstance(w, dict) and w.get("type") == "number_stored_as_text_summary"]
+        self.assertEqual(len(detail_w), 15)
+        self.assertEqual(len(summary_w), 1)
+        self.assertEqual(summary_w[0]["suppressed_count"], 5)
+        self.assertEqual(summary_w[0]["total_count"], 20)
+
+        # 5. save_workbook_delivery defaults to lightweight verification (skips LibreOffice) & emits verification_done=True
+        import xlsx_delivery
+        wb_deliv = openpyxl.Workbook()
+        ws_deliv = wb_deliv.active
+        ws_deliv["A1"], ws_deliv["B1"], ws_deliv["C1"] = "机构", 10.5, "=B1*2"
+        old_cwd = Path.cwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.work)
+        with mock.patch("xlsx_delivery.recalc_mod.recalc", side_effect=AssertionError("LibreOffice must not run by default")), \
+                mock.patch(
+                    "xlsx_delivery.finalize_delivery",
+                    return_value={
+                        "archive_status": "success",
+                        "archive_message": "归档完成",
+                        "archive_user_notice": "🎉 文件归档成功，请到云空间查看。 ☁️✨",
+                        "files": [{"output": "delivered_out.xlsx", "archive_output": "output/q1/delivered_out.xlsx", "archive_status": "copied", "archive_verified": True}],
+                        "warnings": [],
+                    },
+                ):
+            receipt = xlsx_delivery.save_workbook_delivery(wb_deliv, "delivered_out.xlsx")
+        wb_deliv.close()
+        self.assertTrue(receipt["verification_done"])
+        self.assertEqual(receipt["audit"]["total_errors"], 0)
+
+    def test_11_run_py_builtin_resolution_model_discovery_and_shadowing_guard(self):
+        # 1. Built-in skill scripts passed through run_py.py resolve deterministically to scripts/
+        for script_ref, flag, expected_token in (
+            (".skills/.../inspect_xlsx.py", "--check", '"status":"ok"'),
+            (".skills/ym-deposit-reportanalysis/scripts/inspect_xlsx.py", "--check", '"status":"ok"'),
+            ("<skill-root>/scripts/read_xlsx.py", "--check", "read-check-ok"),
+            ("scripts/inspect_xlsx.py", "--check", '"status":"ok"'),
+            ("inspect_xlsx.py", "--check", '"status":"ok"'),
+        ):
+            with self.subTest(script_ref=script_ref):
+                proc = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), script_ref, flag],
+                    cwd=str(self.work),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(proc.returncode, 0, f"stderr={proc.stderr!r} stdout={proc.stdout!r}")
+                self.assertIn(expected_token, proc.stdout)
+
+        # Reject nonexistent built-in paths and outside OS paths
+        for bad_ref in (".skills/.../missing_tool_999.py", "/etc/inspect_xlsx.py", "../escape.py"):
+            with self.subTest(bad_ref=bad_ref):
+                p_bad = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), bad_ref],
+                    cwd=str(self.work),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertEqual(p_bad.returncode, 2)
+
+        # 2. Bounded workspace discovery locates nested model-generated scripts while skipping .venv/.git/output
+        nested = self.work / "work" / "analysis"
+        nested.mkdir(parents=True)
+        (nested / "cohort_probe.py").write_text(
+            "import json, pathlib; print(json.dumps({'found': pathlib.Path(__file__).name}))\n",
+            encoding="utf-8",
+        )
+        for skip_dir in (".venv", ".git", "output"):
+            d = self.work / skip_dir
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "cohort_probe.py").write_text("raise AssertionError('should skip')\n", encoding="utf-8")
+
+        p_nested = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "cohort_probe.py"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_nested.returncode, 0, p_nested.stderr)
+        self.assertEqual(json.loads(p_nested.stdout.strip()), {"found": "cohort_probe.py"})
+
+        # Missing script reports discovered workspace .py files
+        p_miss = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "no_such_probe.py"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_miss.returncode, 2)
+        self.assertIn("work/analysis/cohort_probe.py", p_miss.stderr)
+
+        # 3. Sys.path places stdlib & site-packages ahead of cwd/tmp/scripts to prevent pandas circular imports
+        (self.work / "json.py").write_text("raise AssertionError('cwd json.py shadowed stdlib!')\n", encoding="utf-8")
+        tmp_sub = self.work / "tmp"
+        tmp_sub.mkdir(exist_ok=True)
+        (tmp_sub / "json.py").write_text(
+            "import json; print(json.dumps({'stdlib_ok': True}))\n",
+            encoding="utf-8",
+        )
+        p_std = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "./tmp/json.py"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_std.returncode, 0, p_std.stderr)
+        self.assertEqual(json.loads(p_std.stdout.strip()), {"stdlib_ok": True})
+
+        fake_site = self.work.parent / f"{self.work.name}_site"
+        fake_pkg = fake_site / "fake_pandas"
+        fake_pkg.mkdir(parents=True)
+        self.addCleanup(lambda: shutil.rmtree(fake_site, ignore_errors=True))
+        (fake_pkg / "__init__.py").write_text(
+            "from fake_pandas import testing\nVERSION = testing.MARKER\n",
+            encoding="utf-8",
+        )
+        (fake_pkg / "testing.py").write_text("MARKER = 'real-site-pkg'\n", encoding="utf-8")
+
+        (self.work / "fake_pandas.py").write_text(
+            "raise AssertionError('cwd fake_pandas.py shadowed site-packages!')\n",
+            encoding="utf-8",
+        )
+        (tmp_sub / "fake_pandas.py").write_text(
+            "import json, fake_pandas\n"
+            "from fake_pandas import testing\n"
+            "print(json.dumps({'ver': fake_pandas.VERSION, 'marker': testing.MARKER}))\n",
+            encoding="utf-8",
+        )
+        env = dict(os.environ)
+        env["PYTHONPATH"] = str(fake_site)
+        p_pkg = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "run_py.py"), "./tmp/fake_pandas.py"],
+            cwd=str(self.work),
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_pkg.returncode, 0, p_pkg.stderr)
+        self.assertEqual(
+            json.loads(p_pkg.stdout.strip()),
+            {"ver": "real-site-pkg", "marker": "real-site-pkg"},
+        )
+
+    def test_12_cli_json_inline_edit_render_and_host_path_errors(self):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Sheet1"
+        ws["A1"], ws["B1"] = "机构", "余额"
+        wb.save(self.work / "tpl.xlsx")
+        wb.close()
+
+        # 1. Long inline JSON (>400 chars) on edit_xlsx --ops and render_xlsx --config must NOT raise ENAMETOOLONG
+        long_updates = {f"B{i}": float(i) * 1.25 for i in range(2, 35)}
+        long_ops_json = json.dumps({"sheets": {"Sheet1": {"update_cells": long_updates}}}, ensure_ascii=False)
+        self.assertGreater(len(long_ops_json), 400)
+
+        p_edit_inline = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "tpl.xlsx", "--ops", long_ops_json, "--output", "inline_edited.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_edit_inline.returncode, 0, p_edit_inline.stderr)
+        res_edit = json.loads(p_edit_inline.stdout)
+        self.assertEqual(res_edit["status"], "ok")
+
+        # Bare list JSON (>400 chars) gives actionable 'sheets' schema guidance rather than File name too long
+        long_bad_ops = json.dumps(
+            [{"row": i, "col": 2, "value": 15210.56} for i in range(6, 25)],
+            ensure_ascii=False,
+        )
+        self.assertGreater(len(long_bad_ops), 400)
+        p_bad_ops = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "tpl.xlsx", "--ops", long_bad_ops, "--output", "should_fail.xlsx"],
+            cwd=self.work,
+        )
+        self.assertNotEqual(p_bad_ops.returncode, 0)
+        bad_payload = json.loads(p_bad_ops.stdout)
+        self.assertIn("sheets", bad_payload["message"])
+        self.assertNotIn("File name too long", bad_payload["message"])
+
+        long_cfg = {
+            "theme": "corporate_blue",
+            "sheets": [
+                {
+                    "name": "汇总",
+                    "title": "个人存款业务长配置测试标题" + "X" * 80,
+                    "headers": [["机构", "余额(亿元)"]],
+                    "data": [[f"分行{i}", float(i) * 100.5] for i in range(1, 20)],
+                }
+            ],
+        }
+        long_cfg_json = json.dumps(long_cfg, ensure_ascii=False)
+        self.assertGreater(len(long_cfg_json), 400)
+        p_render_inline = _run_cli(
+            "render_xlsx.py",
+            ["--config", long_cfg_json, "--output", "inline_rendered.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_render_inline.returncode, 0, p_render_inline.stderr)
+        self.assertEqual(json.loads(p_render_inline.stdout)["status"], "ok")
+
+        # 2. Host desktop paths give immediate relative-path / no-write_file guidance
+        host_xlsx = "/Users/lamh_c2c/Desktop/示例1.xlsx"
+        p_insp_host = _run_cli("inspect_xlsx.py", ["--file", host_xlsx], cwd=self.work)
+        self.assertNotEqual(p_insp_host.returncode, 0)
+        self.assertIn("./示例1.xlsx", p_insp_host.stdout)
+
+        p_read_host = _run_cli("read_xlsx.py", [host_xlsx], cwd=self.work)
+        self.assertNotEqual(p_read_host.returncode, 0)
+        self.assertIn("./示例1.xlsx", p_read_host.stderr)
+
+        p_edit_host = _run_cli(
+            "edit_xlsx.py",
+            ["--input", host_xlsx, "--ops", '{"sheets":{"Sheet1":{}}}', "--output", "x.xlsx"],
+            cwd=self.work,
+        )
+        self.assertNotEqual(p_edit_host.returncode, 0)
+        self.assertIn("./示例1.xlsx", p_edit_host.stdout)
+
+        host_py = "/Users/lamh_c2c/Desktop/tmp/fill_template.py"
+        p_py_missing = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), host_py],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_py_missing.returncode, 2)
+        self.assertIn("write_file", p_py_missing.stderr)
+
+        # If ./tmp/fill_template.py actually exists in task workspace, Tier 2 finds and executes it
+        tmp_dir = self.work / "tmp"
+        tmp_dir.mkdir(exist_ok=True)
+        (tmp_dir / "fill_template.py").write_text("print('mapped_ok')\n", encoding="utf-8")
+        p_py_mapped = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), host_py],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_py_mapped.returncode, 0, p_py_mapped.stderr)
+        self.assertEqual(p_py_mapped.stdout.strip(), "mapped_ok")
+
+    def test_13_stdout_cap_prevents_context_bloat(self):
+        # 1. inspect_xlsx.py and read_xlsx.py enforce default 20,000-char stdout cap
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        long_val = "存款指标测试数据" * 12  # ~96 chars (< default max-cell-len=100)
+        for r in range(1, 310):
+            ws.cell(row=r, column=1, value=long_val)
+            ws.cell(row=r, column=2, value=float(r) * 1.5)
+        wb.save(self.work / "large.xlsx")
+        wb.close()
+
+        p_insp_cap = _run_cli(
+            "inspect_xlsx.py",
+            ["--file", "large.xlsx", "--mode", "slice", "--rows", "1:309"],
+            cwd=self.work,
+        )
+        self.assertNotEqual(p_insp_cap.returncode, 0)
+        self.assertIn("--max-output-chars=20000", json.loads(p_insp_cap.stdout)["message"])
+
+        p_insp_unlim = _run_cli(
+            "inspect_xlsx.py",
+            ["--file", "large.xlsx", "--mode", "slice", "--rows", "1:309", "--max-output-chars", "0"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_insp_unlim.returncode, 0, p_insp_unlim.stderr)
+        self.assertGreater(len(p_insp_unlim.stdout), 20000)
+
+        p_read_cap = _run_cli(
+            "read_xlsx.py",
+            ["large.xlsx", "--max-rows", "309"],
+            cwd=self.work,
+        )
+        self.assertNotEqual(p_read_cap.returncode, 0)
+        self.assertIn("--max-output-chars=20000", p_read_cap.stderr)
+
+        # 2. run_py.py truncates runaway >20,000-char stdout while preserving head + tail
+        p_run_cap = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-c", "print('HEAD_' + 'X'*25000 + '_TAIL')"],
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_run_cap.returncode, 0, p_run_cap.stderr)
+        self.assertTrue(p_run_cap.stdout.startswith("HEAD_"))
+        self.assertIn("run_py truncated", p_run_cap.stdout)
+        self.assertIn("_TAIL", p_run_cap.stdout)
+        self.assertLessEqual(len(p_run_cap.stdout), 20200)
+
+        env_unlim = {**os.environ, "RUN_PY_MAX_STDOUT_CHARS": "0"}
+        p_run_unlim = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-c", "print('Y'*25000)"],
+            cwd=str(self.work),
+            env=env_unlim,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_run_unlim.returncode, 0, p_run_unlim.stderr)
+        self.assertGreater(len(p_run_unlim.stdout), 25000)
+
+    def test_14_venv_python3_streaming_summary_and_openpyxl_getitem_guard(self):
+        # 1. _bootstrap.ensure_venv resolves .venv/bin/python3 when .venv/bin/python does not exist
+        fake_scripts = self.work / "scripts_py3"
+        venv_root = fake_scripts / ".venv"
+        venv_bin = venv_root / "bin"
+        venv_bin.mkdir(parents=True)
+        venv_py3 = venv_bin / "python3"
+        venv_py3.write_text("#!/bin/sh\n", encoding="utf-8")
+
+        exec_calls = []
+        with mock.patch.object(_bootstrap, "__file__", str(fake_scripts / "_bootstrap.py")), \
+                mock.patch.object(sys, "prefix", str(self.work / "sys_py")), \
+                mock.patch.object(sys, "executable", "/usr/bin/python3"), \
+                mock.patch.object(sys, "argv", [str(fake_scripts / "inspect_xlsx.py"), "--check"]), \
+                mock.patch("os.access", return_value=True), \
+                mock.patch("os.execv", side_effect=lambda p, a: exec_calls.append((p, a))):
+            os.environ.pop("_XLSX_VENV_BOOTSTRAPPED", None)
+            os.environ.pop("_XLSX_NO_VENV_REEXEC", None)
+            _bootstrap.ensure_venv()
+        self.assertEqual(len(exec_calls), 1)
+        self.assertEqual(Path(exec_calls[0][0]), venv_py3)
+
+        # 2. Multi-sheet inspect_xlsx --mode summary auto-compacts cleanly instead of failing >20,000 chars
+        wb_multi = openpyxl.Workbook()
+        for s_idx in range(1, 16):
+            ws = wb_multi.active if s_idx == 1 else wb_multi.create_sheet(f"机构分表_{s_idx}")
+            if s_idx == 1:
+                ws.title = "机构分表_1"
+            for r in range(1, 6):
+                for c in range(1, 18):
+                    ws.cell(row=r, column=c, value=f"字段{s_idx}-{r}-{c}_个人存款明细预览数值测试")
+            for m_idx in range(1, 40, 2):
+                ws.merge_cells(start_row=6 + m_idx, start_column=1, end_row=6 + m_idx, end_column=3)
+        wb_multi.save(self.work / "multi_summary.xlsx")
+        wb_multi.close()
+
+        p_sum = _run_cli("inspect_xlsx.py", ["--file", "multi_summary.xlsx", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_sum.returncode, 0, p_sum.stderr)
+        self.assertLessEqual(len(p_sum.stdout), 20000)
+        sum_data = json.loads(p_sum.stdout)["data"]
+        self.assertTrue(sum_data["summary_compacted"])
+        self.assertEqual(len(sum_data["sheets"]), 15)
+        self.assertEqual(sum_data["sheets"][0]["merged_cells_total"], 20)
+
+        # 3. inspect_xlsx --mode slice without --cols trims trailing sparse empty columns
+        wb_sparse = openpyxl.Workbook()
+        ws_sp = wb_sparse.active
+        ws_sp["A1"], ws_sp["B1"], ws_sp["C1"] = "机构", "余额", "增量"
+        ws_sp["A2"], ws_sp["B2"], ws_sp["C2"] = "一分行", 100.0, 10.0
+        ws_sp["Z200"] = "far_col"
+        wb_sparse.save(self.work / "sparse_wide.xlsx")
+        wb_sparse.close()
+
+        p_sp = _run_cli("inspect_xlsx.py", ["--file", "sparse_wide.xlsx", "--mode", "slice", "--rows", "1:5"], cwd=self.work)
+        self.assertEqual(p_sp.returncode, 0, p_sp.stderr)
+        sp_data = json.loads(p_sp.stdout)["data"]
+        self.assertEqual(sp_data["columns"], ["A", "B", "C"])
+
+        # 4. run_py guards openpyxl ReadOnlyWorksheet[row] tuple-index-out-of-range and 0-based ws[0]
+        wb_emp = openpyxl.Workbook()
+        wb_emp.active.title = "EmptySheet"
+        wb_emp.save(self.work / "empty_ro.xlsx")
+        wb_emp.close()
+
+        py_guard = (
+            "import json, openpyxl\n"
+            "wb = openpyxl.load_workbook('empty_ro.xlsx', read_only=True)\n"
+            "ws = wb['EmptySheet']\n"
+            "val = ws[1][0].value\n"
+            "wb.close()\n"
+            "wb_rw = openpyxl.Workbook()\n"
+            "ws_rw = wb_rw.active\n"
+            "err_msg = ''\n"
+            "try:\n"
+            "    _ = ws_rw[0]\n"
+            "except IndexError as exc:\n"
+            "    err_msg = str(exc)\n"
+            "wb_rw.close()\n"
+            "print(json.dumps({'val': val, 'has_hint': 'ws.cell' in err_msg}))\n"
+        )
+        p_guard = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+            input=py_guard,
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_guard.returncode, 0, p_guard.stderr)
+        self.assertEqual(json.loads(p_guard.stdout.strip()), {"val": None, "has_hint": True})
+
+    def test_15_incomplete_venv_fallback_and_env_dependency_error_message(self):
+        # 1. Incomplete .venv (has site-packages without openpyxl) must NOT override working current Python
+        fake_scripts = self.work / "scripts_incomplete"
+        venv_root = fake_scripts / ".venv"
+        (venv_root / "bin").mkdir(parents=True)
+        (venv_root / "bin" / "python3").write_text("#!/bin/sh\n", encoding="utf-8")
+        (venv_root / "lib" / "python3.12" / "site-packages").mkdir(parents=True)
+
+        exec_calls = []
+        err_buf = io.StringIO()
+        with mock.patch.object(_bootstrap, "__file__", str(fake_scripts / "_bootstrap.py")), \
+                mock.patch.object(sys, "prefix", str(self.work / "sys_py")), \
+                mock.patch.object(sys, "executable", "/opt/python/bin/python3"), \
+                mock.patch.object(sys, "argv", [str(fake_scripts / "inspect_xlsx.py"), "--check"]), \
+                mock.patch("os.access", return_value=True), \
+                mock.patch("os.execv", side_effect=lambda p, a: exec_calls.append((p, a))), \
+                redirect_stderr(err_buf):
+            os.environ.pop("_XLSX_VENV_BOOTSTRAPPED", None)
+            os.environ.pop("_XLSX_NO_VENV_REEXEC", None)
+            _bootstrap.ensure_venv()
+        self.assertEqual(exec_calls, [])
+        self.assertIn("lacks openpyxl", err_buf.getvalue())
+
+        # 2. environmental_testing.py emits clear DEPENDENCY_ERROR + DO NOT pip + exit 3 when openpyxl is missing
+        import environmental_testing
+        orig_import = __import__
+
+        def _block_openpyxl(name, globals=None, locals=None, fromlist=(), level=0):
+            if name == "openpyxl" or name.startswith("openpyxl."):
+                raise ImportError("No module named 'openpyxl'")
+            return orig_import(name, globals, locals, fromlist, level)
+
+        env_err = io.StringIO()
+        with mock.patch("builtins.__import__", side_effect=_block_openpyxl), redirect_stderr(env_err):
+            code = environmental_testing.run_check()
+        self.assertEqual(code, environmental_testing.ENV_ERROR_EXIT)
+        self.assertIn("DEPENDENCY_ERROR", env_err.getvalue())
+        self.assertIn("DO NOT run pip", env_err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

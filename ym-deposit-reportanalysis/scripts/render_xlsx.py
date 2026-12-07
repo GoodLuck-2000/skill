@@ -25,6 +25,7 @@ from autofit_xlsx import autofit_worksheet
 from run_xlsx_task import question_id_configuration
 from xlsx_delivery import (
     coerce_tabular_cell,
+    load_cli_json_arg,
     load_data_source,
     publish_v2_staged_deliverable,
     reject_windows_or_parent_path,
@@ -417,15 +418,12 @@ def render_workbook(config: dict, dest_path: Path) -> list[str]:
 
 
 def _load_config(config_arg: str) -> tuple[dict, str | None]:
-    if config_arg == "-":
-        raw = sys.stdin.read()
-        if not raw.strip():
-            raise ValueError("Empty stdin JSON config")
-        return json.loads(raw), None
-    path = Path(config_arg)
-    if not path.is_file():
-        raise ValueError(f"Config file not found: {config_arg}")
-    return json.loads(path.read_text(encoding="utf-8")), config_arg
+    return load_cli_json_arg(
+        config_arg,
+        "--config",
+        empty_msg="Empty stdin JSON config",
+        not_found_msg=f"Config file not found: {config_arg}",
+    )
 
 
 def main(argv=None) -> int:
@@ -437,15 +435,15 @@ def main(argv=None) -> int:
         "--recalc",
         dest="recalc",
         action="store_true",
-        help="run LibreOffice formula recalculation before delivery (default: True)",
+        help="run LibreOffice formula recalculation before delivery (default: False)",
     )
     recalc_group.add_argument(
         "--no-recalc",
         dest="recalc",
         action="store_false",
-        help="skip LibreOffice recalculation before delivery",
+        help="skip LibreOffice recalculation and run lightweight static audit (default)",
     )
-    parser.set_defaults(recalc=True)
+    parser.set_defaults(recalc=False)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--protect-input", action="append", default=[])
     parser.add_argument("--question-id", help="explicit trusted task ID when router environment is unavailable")
@@ -454,8 +452,6 @@ def main(argv=None) -> int:
     staged: Path | None = None
     try:
         reject_windows_or_parent_path(args.output, "--output")
-        if args.config != "-":
-            reject_windows_or_parent_path(args.config, "--config")
         config, cfg_file = _load_config(args.config)
         out_path = Path(args.output)
         out_path.parent.mkdir(parents=True, exist_ok=True)

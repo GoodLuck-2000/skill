@@ -427,21 +427,25 @@ def main(argv=None) -> int:
 
     commands.add_parser("check", help="verify Python/Expat/openpyxl runtime, locks, and task-root writability")
 
-    create_p = commands.add_parser("create", help="create a spreadsheet from stdin JSON spec, recalc, verify, archive, and clean")
+    create_p = commands.add_parser("create", help="create a spreadsheet from stdin JSON spec, statically verify, archive, and clean")
     create_p.add_argument("output")
     create_p.add_argument("--protect-input", action="append", default=[])
     create_p.add_argument("--question-id", help="explicit trusted task ID when router environment is unavailable")
     create_p.add_argument("--compact-receipt", action="store_true")
-    create_p.add_argument("--no-recalc", action="store_true")
+    create_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
+    create_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
+    create_p.set_defaults(recalc=False)
     create_p.add_argument("--timeout", type=int, default=30)
 
-    edit_p = commands.add_parser("edit", help="edit an existing spreadsheet from stdin JSON spec, protect input, recalc, verify, and archive")
+    edit_p = commands.add_parser("edit", help="edit an existing spreadsheet from stdin JSON spec, protect input, statically verify, and archive")
     edit_p.add_argument("source")
     edit_p.add_argument("output")
     edit_p.add_argument("--protect-input", action="append", default=[])
     edit_p.add_argument("--question-id")
     edit_p.add_argument("--compact-receipt", action="store_true")
-    edit_p.add_argument("--no-recalc", action="store_true")
+    edit_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
+    edit_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
+    edit_p.set_defaults(recalc=False)
     edit_p.add_argument("--timeout", type=int, default=30)
     edit_p.add_argument("--allow-inherited-errors", action="store_true")
     edit_p.add_argument("--allow-drop-shapes", action="store_true")
@@ -453,10 +457,12 @@ def main(argv=None) -> int:
     convert_p.add_argument("--encoding")
     convert_p.add_argument("--question-id")
     convert_p.add_argument("--compact-receipt", action="store_true")
-    convert_p.add_argument("--no-recalc", action="store_true")
+    convert_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
+    convert_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
+    convert_p.set_defaults(recalc=False)
     convert_p.add_argument("--timeout", type=int, default=30)
 
-    deliver_p = commands.add_parser("deliver", help="verify, recalculate, publish, and archive an already-generated spreadsheet")
+    deliver_p = commands.add_parser("deliver", help="statically verify, publish, and archive an already-generated spreadsheet")
     deliver_p.add_argument("staged_or_output")
     deliver_p.add_argument("final_output", nargs="?")
     deliver_p.add_argument("--protect-input", action="append", default=[])
@@ -465,7 +471,9 @@ def main(argv=None) -> int:
     deliver_p.add_argument("--remove-staged", action="store_true", help="remove staged_or_output after publishing final_output")
     deliver_p.add_argument("--question-id")
     deliver_p.add_argument("--compact-receipt", action="store_true")
-    deliver_p.add_argument("--no-recalc", action="store_true")
+    deliver_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
+    deliver_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
+    deliver_p.set_defaults(recalc=False)
     deliver_p.add_argument("--timeout", type=int, default=30)
     deliver_p.add_argument("--allow-inherited-errors", action="store_true")
 
@@ -491,7 +499,7 @@ def main(argv=None) -> int:
                         spec,
                         out,
                         protected_inputs=[*args.protect_input, *extra_prot],
-                        recalc=not args.no_recalc,
+                        recalc=args.recalc,
                         recalc_timeout=args.timeout,
                         auto_version=False,
                     ),
@@ -509,7 +517,7 @@ def main(argv=None) -> int:
                         out,
                         spec,
                         protected_inputs=[*args.protect_input, *extra_prot],
-                        recalc=not args.no_recalc,
+                        recalc=args.recalc,
                         recalc_timeout=args.timeout,
                         auto_version=False,
                         allow_inherited_errors=args.allow_inherited_errors,
@@ -528,7 +536,7 @@ def main(argv=None) -> int:
                         out,
                         protected_inputs=[*args.protect_input, *extra_prot],
                         encoding=args.encoding,
-                        recalc=not args.no_recalc,
+                        recalc=args.recalc,
                         recalc_timeout=args.timeout,
                         auto_version=False,
                     ),
@@ -541,7 +549,7 @@ def main(argv=None) -> int:
                     source_path=args.source,
                     manifest=args.manifest,
                     remove_staged=args.remove_staged,
-                    recalc=not args.no_recalc,
+                    recalc=args.recalc,
                     recalc_timeout=args.timeout,
                     allow_inherited_errors=args.allow_inherited_errors,
                 )

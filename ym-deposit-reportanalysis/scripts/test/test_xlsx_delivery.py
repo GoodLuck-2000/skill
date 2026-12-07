@@ -248,6 +248,7 @@ class DeliveryAndArchivingTests(unittest.TestCase):
                 xlsx_delivery.create_workbook_delivery(
                     {"columns": ["Val"], "rows": [[{"formula": "=1/0"}]]},
                     "broken.xlsx",
+                    recalc=True,
                 )
         self.assertEqual(recorded, [])
         self.assertFalse((self.work / "broken.xlsx").exists())
@@ -273,6 +274,7 @@ class DeliveryAndArchivingTests(unittest.TestCase):
                 "orig.xlsx",
                 "orig_edited.xlsx",
                 {"set_cells": [{"cell": "A2", "value": 99}]},
+                recalc=True,
                 allow_inherited_errors=True,
             )
         self.assertEqual(res["status"], "edited")

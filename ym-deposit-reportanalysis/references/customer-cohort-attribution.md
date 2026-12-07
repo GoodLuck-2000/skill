@@ -1,6 +1,6 @@
 # 客群统计与三类合计口径规则
 
-用于指导个人存款客群统计表生成与“新增、存续、流失”三类客群统计口径核验。工程核算可直接调用 `<skill-root>/scripts/deposit_calc.py` 中的 `cohort_three_way_summary` 及 `excel_cohort_avg_formula`（详见 [deposit-xlsx-workflow.md](./deposit-xlsx-workflow.md)）。
+用于指导个人存款客群统计表生成与“新增、存续、流失”三类客群统计口径核验。工程核算可直接调用 `.skills/ym-deposit-reportanalysis/scripts/deposit_calc.py` 中的 `cohort_three_way_summary` 及 `excel_cohort_avg_formula`（详见 [deposit-xlsx-workflow.md](./deposit-xlsx-workflow.md)）。
 
 ---
 

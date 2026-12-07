@@ -23,6 +23,8 @@ from autofit_xlsx import autofit_worksheet
 from run_xlsx_task import question_id_configuration
 from xlsx_delivery import (
     coerce_tabular_cell,
+    host_desktop_path_hint,
+    load_cli_json_arg,
     load_data_source,
     publish_v2_staged_deliverable,
     reject_windows_or_parent_path,
@@ -115,7 +117,12 @@ def apply_edits(
     coordinate_to_tuple = require_package("openpyxl.utils", package_name="openpyxl").coordinate_to_tuple
 
     if not isinstance(ops, dict) or not isinstance(ops.get("sheets"), dict):
-        raise ValueError("Edit instructions must be a JSON object with a 'sheets' mapping")
+        raise ValueError(
+            "Edit instructions must be a JSON object with a 'sheets' mapping, e.g. "
+            '{"sheets": {"<工作表名>": {"update_cells": {"B6": 15210.56}, "write_tables": [...], "append_rows": [...]}}}; '
+            "bare lists like [{\"row\":6,\"col\":2,\"value\":...}] are unsupported—pass valid JSON via --ops - <<'JSON' ... JSON, "
+            "or use run_py.py - <<'PY' with openpyxl + xlsx_delivery.save_workbook_delivery()"
+        )
 
     suffix = input_path.suffix.lower()
     keep_vba = suffix == ".xlsm" or dest_path.suffix.lower() == ".xlsm"
@@ -214,15 +221,12 @@ def apply_edits(
 
 
 def _load_ops(ops_arg: str) -> tuple[dict, str | None]:
-    if ops_arg == "-":
-        raw = sys.stdin.read()
-        if not raw.strip():
-            raise ValueError("Empty stdin JSON edit instructions")
-        return json.loads(raw), None
-    path = Path(ops_arg)
-    if not path.is_file():
-        raise ValueError(f"Ops JSON file not found: {ops_arg}")
-    return json.loads(path.read_text(encoding="utf-8")), ops_arg
+    return load_cli_json_arg(
+        ops_arg,
+        "--ops",
+        empty_msg="Empty stdin JSON edit instructions",
+        not_found_msg=f"Ops JSON file not found: {ops_arg}",
+    )
 
 
 def main(argv=None) -> int:
@@ -237,15 +241,15 @@ def main(argv=None) -> int:
         "--recalc",
         dest="recalc",
         action="store_true",
-        help="run LibreOffice formula recalculation before delivery (default: True)",
+        help="run LibreOffice formula recalculation before delivery (default: False)",
     )
     recalc_group.add_argument(
         "--no-recalc",
         dest="recalc",
         action="store_false",
-        help="skip LibreOffice recalculation before delivery",
+        help="skip LibreOffice recalculation and run lightweight static audit (default)",
     )
-    parser.set_defaults(recalc=True)
+    parser.set_defaults(recalc=False)
     parser.add_argument("--timeout", type=int, default=60)
     parser.add_argument("--protect-input", action="append", default=[])
     parser.add_argument("--question-id", help="explicit trusted task ID when router environment is unavailable")
@@ -255,10 +259,12 @@ def main(argv=None) -> int:
     try:
         reject_windows_or_parent_path(args.input, "--input")
         reject_windows_or_parent_path(args.output, "--output")
-        if args.ops != "-":
-            reject_windows_or_parent_path(args.ops, "--ops")
-        if not args.input.is_file():
-            raise ValueError(f"Input file not found: {args.input}")
+        try:
+            input_exists = args.input.is_file()
+        except OSError:
+            input_exists = False
+        if not input_exists:
+            raise ValueError(f"Input file not found: {args.input}{host_desktop_path_hint(args.input)}")
         ops, ops_file = _load_ops(args.ops)
 
         out_path = Path(args.output)

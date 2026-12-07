@@ -9,7 +9,7 @@ import tempfile
 
 _scripts_dir = str(Path(__file__).resolve().parent)
 if _scripts_dir not in sys.path:
-    sys.path.insert(0, _scripts_dir)
+    sys.path.append(_scripts_dir)
 
 from _bootstrap import bootstrap
 
@@ -124,12 +124,49 @@ def run_check():
     try:
         import openpyxl
     except ImportError as exc:
-        print(f"Error: missing required spreadsheet dependency openpyxl: {exc}", file=sys.stderr)
+        print(
+            f"DEPENDENCY_ERROR: missing required spreadsheet dependency openpyxl ({exc}). "
+            "Sandbox has no PyPI access; DO NOT run pip/pip3 install or search /opt/python. "
+            "Stop all tool calls immediately and report this environment dependency failure to the user.",
+            file=sys.stderr,
+        )
         return ENV_ERROR_EXIT
 
     print(f"check-ok openpyxl={getattr(openpyxl, '__version__', 'unknown')}")
     pandas_spec = importlib.util.find_spec("pandas")
-    print(f"check-ok pandas={'available' if pandas_spec is not None else 'missing'}")
+    if pandas_spec is None:
+        print("check-ok pandas=missing")
+    else:
+        try:
+            pandas_mod = importlib.import_module("pandas")
+            print(f"check-ok pandas={getattr(pandas_mod, '__version__', 'available')}")
+        except Exception as exc:
+            print(f"check-warn pandas=import_failed reason={exc}")
+
+    scripts_root = Path(__file__).resolve().parent
+    required_builtins = (
+        "inspect_xlsx.py",
+        "read_xlsx.py",
+        "edit_xlsx.py",
+        "render_xlsx.py",
+        "autofit_xlsx.py",
+        "recalc_audit.py",
+        "deposit_calc.py",
+        "run_py.py",
+        "run_xlsx_task.py",
+        "cleanup_task.py",
+    )
+    missing_builtins = [name for name in required_builtins if not (scripts_root / name).is_file()]
+    if missing_builtins:
+        print(f"Error: missing built-in skill script(s): {missing_builtins}", file=sys.stderr)
+        return ENV_ERROR_EXIT
+    if (scripts_root / ".venv" / "bin" / "python3").is_file():
+        print("check-ok venv_bin=python3")
+    elif (scripts_root / ".venv" / "bin" / "python").is_file():
+        print("check-ok venv_bin=python")
+    else:
+        print("check-ok venv_bin=none (use python3 -I -B)")
+    print("check-ok builtin_scripts=" + ",".join(required_builtins))
 
     # 输出当前工作目录和任务工作目录
     task_workspace = get_task_workspace()

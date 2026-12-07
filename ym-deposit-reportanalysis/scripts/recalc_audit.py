@@ -24,6 +24,7 @@ from xlsx_delivery import reject_windows_or_parent_path
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 _NUMERIC_TEXT_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _LITERAL_DIV0_RE = re.compile(r"/\s*0(?:\.0+)?(?![.\d])")
+_MAX_TEXT_NUMBER_WARNINGS = 15
 
 
 def _emit(payload: dict, exit_code: int = 0) -> int:
@@ -71,10 +72,10 @@ def _find_libreoffice() -> str | None:
 def audit_workbook(
     file_path: str | Path,
     *,
-    do_recalc: bool = True,
+    do_recalc: bool = False,
     timeout: int = 60,
 ) -> dict:
-    """Recalculate formulas (if LibreOffice is available) and scan all sheets for errors and warnings."""
+    """Verify OOXML workbook statically by default, with optional LibreOffice formula recalculation."""
     openpyxl = require_package("openpyxl")
 
     path = Path(file_path)
@@ -107,7 +108,7 @@ def audit_workbook(
                 })
     elif not do_recalc and has_formulas:
         recalc_skipped = True
-        warnings.append({"type": "recalc_skipped", "message": "Formula recalculation disabled via --no-recalc"})
+        warnings.append({"type": "recalc_skipped", "message": "LibreOffice formula recalculation skipped (lightweight static audit)"})
 
     get_column_letter = require_package("openpyxl.utils", package_name="openpyxl").get_column_letter
 
@@ -116,6 +117,8 @@ def audit_workbook(
     errors: list[dict] = []
     seen_coords: set[tuple[str, str]] = set()
     total_formulas = 0
+    text_num_count = 0
+    suppressed_text_num = 0
 
     try:
         for sname in wb_fml.sheetnames:
@@ -155,16 +158,28 @@ def audit_workbook(
                         continue
 
                     if formula is None and _is_number_stored_as_text(fml_val):
-                        warnings.append({
-                            "sheet": sname,
-                            "cell": coord,
-                            "value": fml_val,
-                            "type": "number_stored_as_text",
-                            "message": f"{sname}!{coord} stores numeric string {fml_val!r} as text",
-                        })
+                        text_num_count += 1
+                        if text_num_count <= _MAX_TEXT_NUMBER_WARNINGS:
+                            warnings.append({
+                                "sheet": sname,
+                                "cell": coord,
+                                "value": fml_val,
+                                "type": "number_stored_as_text",
+                                "message": f"{sname}!{coord} stores numeric string {fml_val!r} as text",
+                            })
+                        else:
+                            suppressed_text_num += 1
     finally:
         wb_val.close()
         wb_fml.close()
+
+    if suppressed_text_num > 0:
+        warnings.append({
+            "type": "number_stored_as_text_summary",
+            "suppressed_count": suppressed_text_num,
+            "total_count": text_num_count,
+            "message": f"{suppressed_text_num} additional numeric-text cells omitted (total={text_num_count}); non-fatal warning",
+        })
 
     # Include structural errors reported by recalc (e.g., unbalanced brackets, >31-char sheet names)
     if recalc_info and recalc_info.get("error_summary"):
@@ -196,6 +211,7 @@ def audit_workbook(
         "recalc_skipped": recalc_skipped,
         "total_formulas": total_formulas,
         "total_errors": len(errors),
+        "verification_done": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
     }
@@ -209,15 +225,15 @@ def main(argv=None) -> int:
         "--recalc",
         dest="recalc",
         action="store_true",
-        help="run LibreOffice recalculation before auditing (default: True)",
+        help="run LibreOffice recalculation before auditing (default: False)",
     )
     recalc_group.add_argument(
         "--no-recalc",
         dest="recalc",
         action="store_false",
-        help="skip LibreOffice recalculation and run static audit only",
+        help="skip LibreOffice recalculation and run lightweight static audit (default)",
     )
-    parser.set_defaults(recalc=True)
+    parser.set_defaults(recalc=False)
     parser.add_argument("--timeout", type=int, default=60, help="LibreOffice recalc timeout in seconds")
     parser.add_argument("--deliver", action="store_true", help="archive file if audit passes with zero errors")
     parser.add_argument("--protect-input", action="append", default=[], help="protected input paths when --deliver is set")

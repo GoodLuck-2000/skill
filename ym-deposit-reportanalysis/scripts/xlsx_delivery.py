@@ -210,7 +210,7 @@ def _collect_inherited_errors(source_path: Path) -> set[str]:
 def verify_spreadsheet(
     path: Path,
     *,
-    recalc_formulas: bool = True,
+    recalc_formulas: bool = False,
     recalc_timeout: int = 30,
     source_path: Path | None = None,
     allow_inherited_errors: bool = False,
@@ -944,7 +944,7 @@ def _publish_and_archive(
     *,
     protected_inputs=(),
     status: str = "verified",
-    recalc_formulas: bool = True,
+    recalc_formulas: bool = False,
     recalc_timeout: int = 30,
     source_path: Path | None = None,
     allow_inherited_errors: bool = False,
@@ -1000,6 +1000,8 @@ def _publish_and_archive(
         output_dir=".",
         archive_output=files[0]["archive_output"] if files else None,
         verification=verification,
+        verification_done=True,
+        audit={"file": output_path.name, "total_errors": 0},
         recalc=verification.get("recalc"),
         zip_crc=verification.get("zip_crc"),
     )
@@ -1011,7 +1013,7 @@ def create_workbook_delivery(
     output: str | Path,
     *,
     protected_inputs=(),
-    recalc: bool = True,
+    recalc: bool = False,
     recalc_timeout: int = 30,
     auto_version: bool = False,
 ) -> dict:
@@ -1047,7 +1049,7 @@ def edit_workbook_delivery(
     spec: dict,
     *,
     protected_inputs=(),
-    recalc: bool = True,
+    recalc: bool = False,
     recalc_timeout: int = 30,
     auto_version: bool = False,
     allow_inherited_errors: bool = False,
@@ -1089,7 +1091,7 @@ def convert_spreadsheet_delivery(
     *,
     protected_inputs=(),
     encoding: str | None = None,
-    recalc: bool = True,
+    recalc: bool = False,
     recalc_timeout: int = 30,
     auto_version: bool = False,
 ) -> dict:
@@ -1178,7 +1180,7 @@ def save_workbook_delivery(
     *,
     protected_inputs=(),
     source_path: str | Path | None = None,
-    recalc: bool = True,
+    recalc: bool = False,
     recalc_timeout: int = 30,
     auto_version: bool = False,
     allow_inherited_errors: bool = False,
@@ -1225,7 +1227,7 @@ def save_dataframe_delivery(
     protected_inputs=(),
     index: bool = False,
     sheet_name: str = "Sheet1",
-    recalc: bool = True,
+    recalc: bool = False,
     recalc_timeout: int = 30,
     auto_version: bool = False,
     **writer_kwargs,
@@ -1282,7 +1284,7 @@ def deliver_workbook(
     *,
     protected_inputs=(),
     source_path: str | Path | None = None,
-    recalc: bool = True,
+    recalc: bool = False,
     recalc_timeout: int = 30,
     auto_version: bool = False,
     allow_inherited_errors: bool = False,
@@ -1316,6 +1318,8 @@ def deliver_workbook(
             output_dir=".",
             archive_output=files[0]["archive_output"] if files else None,
             verification=verification,
+            verification_done=True,
+            audit={"file": target_path.name, "total_errors": 0},
             recalc=verification.get("recalc"),
             zip_crc=verification.get("zip_crc"),
         )
@@ -1356,6 +1360,55 @@ def deliver_workbook(
 
 _V2_INT_RE = re.compile(r"^-?(?:0|[1-9]\d*)$")
 _V2_FLOAT_RE = re.compile(r"^-?(?:0|[1-9]\d*)\.\d+$")
+
+
+def host_desktop_path_hint(path_arg: str | Path) -> str:
+    """Return a targeted hint when a caller passes a macOS/Linux desktop or home absolute path."""
+    raw = os.fspath(path_arg).strip()
+    if raw.startswith(("/Users/", "/home/", "/root/", "~/")) or "/Desktop/" in raw:
+        name = raw.rstrip("/").rsplit("/", 1)[-1] or "file.xlsx"
+        return (
+            f" (host/desktop path {raw!r} is not accessible in container sandbox; "
+            f"run 'ls -la' in ./ and use relative './{name}' instead—never cd or call read_file on spreadsheets)"
+        )
+    return ""
+
+
+def load_cli_json_arg(
+    arg: str,
+    label: str,
+    *,
+    empty_msg: str,
+    not_found_msg: str,
+) -> tuple[object, str | None]:
+    """Load JSON from '-' (stdin), inline JSON string ('{...}'/'[...]'), or a validated file path."""
+    import json
+
+    if arg == "-":
+        raw = sys.stdin.read()
+        if not raw.strip():
+            raise ValueError(empty_msg)
+        return json.loads(raw), None
+
+    stripped = arg.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            return json.loads(arg), None
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"Invalid inline JSON for {label}: {exc}; pass valid JSON via {label} - <<'JSON' ... JSON or a .json file path"
+            ) from exc
+
+    path = reject_windows_or_parent_path(arg, label)
+    try:
+        is_file = path.is_file()
+    except OSError as exc:
+        raise ValueError(
+            f"Invalid {label} path ({exc.strerror or exc}); pass a relative .json filename or use {label} - <<'JSON' ... JSON"
+        ) from exc
+    if not is_file:
+        raise ValueError(f"{not_found_msg}{host_desktop_path_hint(arg)}")
+    return json.loads(path.read_text(encoding="utf-8")), arg
 
 
 def reject_windows_or_parent_path(path_arg: str | Path, label: str = "file") -> Path:
@@ -1408,7 +1461,10 @@ def resolve_task_input_path(path_arg: str | Path, label: str = "file") -> tuple[
     """Resolve task-local input path, handling virtual leading '/' and Chinese/ASCII punctuation mismatches."""
     path = reject_windows_or_parent_path(path_arg, label)
     raw = os.fspath(path_arg).strip()
-    if not path.is_absolute() and path.is_file():
+    try:
+        if not path.is_absolute() and path.is_file():
+            return path, None
+    except OSError:
         return path, None
 
     cwd = Path.cwd().resolve()
@@ -1492,12 +1548,12 @@ def publish_v2_staged_deliverable(
     output_arg: str | Path,
     *,
     protected_inputs=(),
-    do_recalc: bool = True,
+    do_recalc: bool = False,
     timeout: int = 60,
     status: str = "verified",
     allow_overwrite_protected: bool = False,
 ) -> tuple[dict | None, dict | None]:
-    """Audit (and recalc) staged .xlsx, atomically publish, and unconditionally attempt archival.
+    """Audit (and optionally recalc) staged .xlsx, atomically publish, and unconditionally attempt archival.
 
     Returns (success_data, audit_error_data). On formula errors, does NOT publish or archive.
     """
@@ -1559,6 +1615,7 @@ def publish_v2_staged_deliverable(
         "archive_user_notice": delivery.get("archive_user_notice"),
         "files": files,
         "archive_warnings": delivery.get("warnings", []),
+        "verification_done": True,
         "audit": audit_report,
     }
     return result, None

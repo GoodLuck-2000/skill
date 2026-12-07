@@ -27,7 +27,14 @@ bootstrap()
 
 from archive_delivery import finalize_delivery, validate_delivery_output, validate_input_path
 from office.runtime import check_runtime
-from xlsx_delivery import EXCEL_SUFFIXES, TABULAR_SUFFIXES, inspect_ooxml_features, resolve_task_input_path
+from xlsx_delivery import (
+    EXCEL_SUFFIXES,
+    TABULAR_SUFFIXES,
+    host_desktop_path_hint,
+    inspect_ooxml_features,
+    normalize_punctuation_name,
+    resolve_task_input_path,
+)
 
 CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 UNSUPPORTED_WPS_SUFFIXES = {".wps", ".et", ".ett"}
@@ -345,9 +352,21 @@ def _read_excel(
             offset=offset,
         )
     try:
-        target_sheets = [sheet_name] if sheet_name else list(wb_formulas.sheetnames)
         if sheet_name and sheet_name not in wb_formulas.sheetnames:
-            raise ValueError(f"Worksheet not found: {sheet_name!r}")
+            stripped = sheet_name.strip()
+            exact_strip = [s for s in wb_formulas.sheetnames if s.strip() == stripped]
+            if len(exact_strip) == 1:
+                sheet_name = exact_strip[0]
+            else:
+                target_norm = normalize_punctuation_name(stripped)
+                norm_matches = [
+                    s for s in wb_formulas.sheetnames if normalize_punctuation_name(s.strip()) == target_norm
+                ]
+                if len(norm_matches) == 1:
+                    sheet_name = norm_matches[0]
+                else:
+                    raise ValueError(f"Worksheet not found: {sheet_name!r}")
+        target_sheets = [sheet_name] if sheet_name else list(wb_formulas.sheetnames)
 
         sheets_out = []
         total_formulas = 0
@@ -553,7 +572,54 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def main(argv=None) -> int:
+def read_file(
+    file_path: str | Path,
+    *,
+    summary: bool = False,
+    sheet: str | None = None,
+    cell_range: str | None = None,
+    max_rows: int = 100,
+    offset: int = 0,
+    include_styles: bool = False,
+) -> dict:
+    """Read XLSX/XLSM/XLTX/CSV/TSV files programmatically with path resolution and security checks."""
+    path, resolved_file = resolve_task_input_path(file_path, "input")
+    hint = host_desktop_path_hint(file_path)
+    if hint:
+        try:
+            exists = path.is_file()
+        except OSError:
+            exists = False
+        if not exists:
+            raise ValueError(f"Input file not found: {file_path}{hint}")
+    _check_native_input(path)
+    validate_input_path(path)
+    suffix = path.suffix.lower()
+    if suffix not in EXCEL_SUFFIXES | TABULAR_SUFFIXES:
+        raise UnsupportedInputError(f"不支持的文件格式 {suffix}；仅支持 .xlsx/.xlsm/.xltx/.csv/.tsv")
+
+    if suffix in TABULAR_SUFFIXES:
+        data = _read_tabular(path, summary=summary, max_rows=max_rows, offset=offset)
+    else:
+        data = _read_excel(
+            path,
+            summary=summary,
+            sheet_name=sheet,
+            cell_range=cell_range,
+            max_rows=max_rows,
+            offset=offset,
+            include_styles=include_styles,
+        )
+    if resolved_file:
+        data["resolved_file"] = resolved_file
+    return data
+
+
+# Compatibility alias for callers writing `from read_xlsx import read_xlsx`
+read_xlsx = read_file
+
+
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, nargs="?", help="input .xlsx, .xlsm, .xltx, .csv, or .tsv file")
     parser.add_argument("--check", action="store_true", help="check read-only runtime support without output probes")
@@ -566,7 +632,7 @@ def main(argv=None) -> int:
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--include-styles", action="store_true", help="include font/fill hex colors for input-cell detection")
     parser.add_argument("--format", choices=("json", "text"), default="json")
-    parser.add_argument("--max-output-chars", type=int, default=32000)
+    parser.add_argument("--max-output-chars", type=int, default=20000)
 
     args = parser.parse_args(argv)
     if args.check:
@@ -580,39 +646,29 @@ def main(argv=None) -> int:
         parser.error("--delivery requires -o")
 
     try:
-        args.input, resolved_file = resolve_task_input_path(args.input, "input")
-        _check_native_input(args.input)
-        validate_input_path(args.input)
-        suffix = args.input.suffix.lower()
-        if suffix not in EXCEL_SUFFIXES | TABULAR_SUFFIXES:
-            raise UnsupportedInputError(f"不支持的文件格式 {suffix}；仅支持 .xlsx/.xlsm/.xltx/.csv/.tsv")
+        data = read_file(
+            args.input,
+            summary=args.summary,
+            sheet=args.sheet,
+            cell_range=args.cell_range,
+            max_rows=args.max_rows,
+            offset=args.offset,
+            include_styles=args.include_styles,
+        )
+        protected_input = Path(data.get("resolved_file") or args.input)
 
         if args.output is not None:
-            args.output = validate_delivery_output(args.output, protected_inputs=[args.input])
+            args.output = validate_delivery_output(args.output, protected_inputs=[protected_input])
             if args.delivery and args.output.exists():
                 raise ValueError("Delivery output already exists; choose a new filename")
 
-        if suffix in TABULAR_SUFFIXES:
-            data = _read_tabular(args.input, summary=args.summary, max_rows=args.max_rows, offset=args.offset)
+        if args.format == "text":
+            text = _render_text(data)
+        elif args.output:
+            text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
         else:
-            data = _read_excel(
-                args.input,
-                summary=args.summary,
-                sheet_name=args.sheet,
-                cell_range=args.cell_range,
-                max_rows=args.max_rows,
-                offset=args.offset,
-                include_styles=args.include_styles,
-            )
-        if resolved_file:
-            data["resolved_file"] = resolved_file
-
-        text = (
-            _render_text(data)
-            if args.format == "text"
-            else json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        )
-        if len(text) > args.max_output_chars and not args.output:
+            text = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+        if args.max_output_chars > 0 and len(text) > args.max_output_chars and not args.output:
             raise ValueError(
                 f"Output ({len(text)} chars) exceeds --max-output-chars={args.max_output_chars}; "
                 "use --summary, --sheet, --range, smaller --max-rows, or process the full table via run_py.py"
@@ -621,7 +677,7 @@ def main(argv=None) -> int:
         if args.output:
             _atomic_write_bytes(args.output, text.encode("utf-8"))
             if args.delivery:
-                summary = finalize_delivery(args.output, [args.input], status="read_exported")
+                summary = finalize_delivery(args.output, [protected_input], status="read_exported")
                 summary["format"] = data["format"]
                 summary["output_written"] = True
                 print(json.dumps(summary, ensure_ascii=False))

@@ -18,7 +18,7 @@
 
 ## 2. 公式重算与 `not_computed`
 
-`openpyxl` 写入的公式只是字符串，**不包含缓存计算值**。`render_xlsx.py`、`edit_xlsx.py`、`run_xlsx_task.py` 与 `recalc_audit.py` 均通过 `recalc.py` + `office/soffice.py` 在隔离副本上调用 LibreOffice 重算并回写 `<v>` 缓存值（无 LibreOffice 时 `recalc_audit.py` 自动标记 `recalc_skipped: true` 并继续静态扫描）。
+`openpyxl` 写入的公式只是字符串，**不包含缓存计算值**。`render_xlsx.py`、`edit_xlsx.py`、`run_xlsx_task.py` 与 `recalc_audit.py` **默认执行几十毫秒级静态核验**（ZIP/OOXML 完整、Excel 错误字面量与语法检查，不冷启动 LibreOffice）；仅在显式传入 `--recalc` 或 `recalc=True` 时，才通过 `recalc.py` + `office/soffice.py` 在隔离副本上调用 LibreOffice 重算并回写 `<v>` 缓存值。用户直接用 Excel/WPS 打开时会自动重算公式。
 
 - **`not_computed`**：LibreOffice 不支持的函数（`_xlfn.XLOOKUP`、`_xlfn.LET`）或外部工作簿链接（`='[1]Returns Analysis'!$B$2`）经 openpyxl 保存后缓存为空，直到 Excel 打开才计算；依赖它们的公式也会报 `#NAME?`，`IFERROR(...)` 会返回兜底值且旧缓存可能过时，均须保留公式并如实告知用户。
 - **直接编辑 XML 后**务必删除已修改公式的 `<v>` 节点，否则保留旧值会导致有错公式只被列入 `not_computed` 而不报错。
@@ -34,6 +34,7 @@
 
 - **读取模型需两次加载**：`data_only=True` 只返缓存值不含公式；默认模式只返公式不含值。**严禁对 `data_only=True` 加载的工作簿执行保存**，否则公式会永久变成字面值。
 - **合并单元格**：只写左上角锚点单元格，其余单元格为只读 `MergedCell`（`edit_xlsx.py` 已内置自动解析）。
+- **1-based 安全单元格读取**：遍历/读取单元格一律使用 `ws.cell(row=r, column=c).value`（1-based）或 `ws.iter_rows(values_only=True)`；**严禁使用 `ws[row][col]` 下标**，避免空行或只读工作表抛出 `IndexError: tuple index out of range`。
 - **`.xlsm` 保留宏**：`load_workbook(..., keep_vba=True)`。
 - **含空格工作表名引用**：跨表引用必须加单引号 `='Assumptions Inputs'!$B$5`，否则求值为 `#VALUE!`。
 - **文本框、形状与切片器保护**：用 openpyxl 保存会丢弃 `xl/drawings/` 中的 `<xdr:sp ` 与 `xl/slicers/`；修改前先用 `inspect_xlsx.py --mode summary` 或 `read_xlsx.py --summary` 检查。

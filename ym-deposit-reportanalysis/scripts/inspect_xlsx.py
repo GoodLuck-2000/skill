@@ -29,6 +29,7 @@ from office.runtime import check_runtime
 from xlsx_delivery import (
     EXCEL_SUFFIXES,
     TABULAR_SUFFIXES,
+    host_desktop_path_hint,
     inspect_ooxml_features,
     normalize_punctuation_name,
     resolve_task_input_path,
@@ -223,16 +224,31 @@ def _build_grid_summary_and_slice(
 
     start_r, end_r = _parse_rows_spec(rows_spec, max_row)
     start_c, end_c = _parse_cols_spec(cols_spec, effective_max_col)
-    col_letters = [_index_to_col(c) for c in range(start_c, end_c + 1)] if end_c >= start_c else []
 
     cell_getter = meta["cell_getter"]
     merge_fill_map: dict[tuple[int, int], object] = {}
     if unmerge_fill:
         for r1, r2, c1, c2 in meta["merge_bounds"]:
             anchor_val = cell_getter(r1, c1)
-            for rr in range(r1, r2 + 1):
-                for cc in range(c1, c2 + 1):
+            for rr in range(max(r1, start_r), min(r2, end_r) + 1):
+                for cc in range(max(c1, start_c), min(c2, end_c) + 1):
                     merge_fill_map[(rr, cc)] = anchor_val
+
+    if cols_spec is None and end_c > start_c and end_r >= start_r:
+        slice_max_c = 1
+        for r_idx in range(start_r, end_r + 1):
+            for c_idx in range(end_c, 0, -1):
+                raw_val = merge_fill_map[(r_idx, c_idx)] if (r_idx, c_idx) in merge_fill_map else cell_getter(r_idx, c_idx)
+                if raw_val is not None and (not isinstance(raw_val, str) or raw_val != ""):
+                    if c_idx > slice_max_c:
+                        slice_max_c = c_idx
+                    break
+        for r1, r2, _c1, c2 in meta["merge_bounds"]:
+            if not (r2 < start_r or r1 > end_r):
+                slice_max_c = max(slice_max_c, min(c2, end_c))
+        end_c = max(start_c, slice_max_c)
+
+    col_letters = [_index_to_col(c) for c in range(start_c, end_c + 1)] if end_c >= start_c else []
 
     sliced_rows = []
     for r_idx in range(start_r, end_r + 1):
@@ -246,6 +262,8 @@ def _build_grid_summary_and_slice(
         "file": file_name,
         "format": fmt,
         "sheet": target_name,
+        "sheet_max_row": max_row,
+        "sheet_max_col": reported_max_col,
         "unmerge_fill": unmerge_fill,
         "rows_range": [start_r, end_r] if end_r >= start_r else [],
         "cols_range": [col_letters[0], col_letters[-1]] if col_letters else [],
@@ -853,6 +871,74 @@ def _inspect_xlsx_xml_fallback(
     )
 
 
+_ZIP_MERGE_RE = re.compile(rb'<(?:\w+:)?mergeCell\b[^>]*\bref="([^"]+)"')
+_ZIP_DIM_RE = re.compile(rb'<(?:\w+:)?dimension\b[^>]*\bref="([^"]+)"')
+_ZIP_FORMULA_RE = re.compile(rb'<(?:\w+:)?f[\s/>]')
+
+
+def _scan_xlsx_zip_sheets(path: Path) -> dict[str, dict]:
+    """Read merge ranges, dimensions, and formula counts directly from .xlsx worksheet XML."""
+    info_map: dict[str, dict] = {}
+    try:
+        with zipfile.ZipFile(path, "r") as zf:
+            norm_to_raw = {n.replace("\\", "/").lstrip("./").lower(): n for n in zf.namelist()}
+            rels_map: dict[str, str] = {}
+            if "xl/_rels/workbook.xml.rels" in norm_to_raw:
+                rels_root = ET.fromstring(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
+                for rel in rels_root:
+                    rid = rel.get("Id")
+                    tgt = (rel.get("Target") or "").replace("\\", "/").lstrip("/")
+                    if rid and tgt:
+                        if not tgt.startswith("xl/"):
+                            tgt = f"xl/{tgt}"
+                        rels_map[rid] = tgt.lower()
+            if "xl/workbook.xml" not in norm_to_raw:
+                return info_map
+            wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
+            idx = 0
+            for elem in wb_root.iter():
+                if elem.tag.rsplit("}", 1)[-1] != "sheet":
+                    continue
+                idx += 1
+                sname = elem.get("name", "")
+                rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "id"), None)
+                tgt_norm = rels_map.get(rid or "")
+                if not tgt_norm or tgt_norm not in norm_to_raw:
+                    guess = f"xl/worksheets/sheet{idx}.xml"
+                    tgt_norm = guess if guess in norm_to_raw else None
+                is_chart = bool(tgt_norm and "chartsheet" in tgt_norm)
+                merges: list[str] = []
+                merge_bounds: list[tuple[int, int, int, int]] = []
+                formula_count = 0
+                dim_max_row = 0
+                dim_max_col = 0
+                if not is_chart and tgt_norm and tgt_norm in norm_to_raw:
+                    raw_xml = zf.read(norm_to_raw[tgt_norm])
+                    for m in _ZIP_MERGE_RE.findall(raw_xml):
+                        ref = m.decode("utf-8", "replace")
+                        merges.append(ref)
+                        b = _parse_merge_ref(ref)
+                        if b:
+                            merge_bounds.append(b)
+                    formula_count = len(_ZIP_FORMULA_RE.findall(raw_xml))
+                    dim_m = _ZIP_DIM_RE.search(raw_xml[:4096])
+                    if dim_m:
+                        dim_b = _parse_merge_ref(dim_m.group(1).decode("utf-8", "replace"))
+                        if dim_b:
+                            dim_max_row, dim_max_col = dim_b[1], dim_b[3]
+                info_map[sname] = {
+                    "is_chartsheet": is_chart,
+                    "merges": merges,
+                    "merge_bounds": merge_bounds,
+                    "formula_count": formula_count,
+                    "dim_max_row": dim_max_row,
+                    "dim_max_col": dim_max_col,
+                }
+    except Exception:
+        return {}
+    return info_map
+
+
 def _inspect_excel(
     path: Path,
     *,
@@ -865,11 +951,12 @@ def _inspect_excel(
 ) -> dict:
     openpyxl = require_package("openpyxl")
     features = inspect_ooxml_features(path)
+    zip_sheet_info = _scan_xlsx_zip_sheets(path) if path.suffix.lower() in EXCEL_SUFFIXES else {}
 
     wb_f = None
     wb_v = None
     try:
-        wb_f = openpyxl.load_workbook(path, data_only=False, read_only=False)
+        wb_f = openpyxl.load_workbook(path, data_only=False, read_only=True)
         wb_v = openpyxl.load_workbook(path, data_only=True, read_only=True)
     except Exception:
         if wb_f is not None:
@@ -888,27 +975,38 @@ def _inspect_excel(
         )
 
     try:
-        def _build_cached_grid(sname: str) -> dict[tuple[int, int], object]:
-            grid: dict[tuple[int, int], object] = {}
-            if sname not in wb_v.sheetnames:
-                return grid
-            ws_v = wb_v[sname]
-            if not hasattr(ws_v, "iter_rows"):
-                return grid
-            if hasattr(ws_v, "reset_dimensions"):
-                ws_v.reset_dimensions()
-            for r_idx, row_vals in enumerate(ws_v.iter_rows(values_only=True), start=1):
-                for c_idx, val in enumerate(row_vals, start=1):
-                    if val is not None:
-                        grid[(r_idx, c_idx)] = val
-            return grid
-
         def _is_worksheet(ws) -> bool:
-            return hasattr(ws, "merged_cells") and hasattr(ws, "iter_rows")
+            return hasattr(ws, "iter_rows")
+
+        def _stream_grid(sname: str, min_r: int, max_r: int, max_c: int) -> dict[tuple[int, int], object]:
+            grid: dict[tuple[int, int], object] = {}
+            if max_r < min_r or max_c < 1 or sname not in wb_f.sheetnames:
+                return grid
+            ws_f = wb_f[sname]
+            if not _is_worksheet(ws_f):
+                return grid
+            ws_v = wb_v[sname] if sname in wb_v.sheetnames else None
+            if ws_v is not None and hasattr(ws_v, "iter_rows"):
+                for r_idx, row_vals in enumerate(
+                    ws_v.iter_rows(min_row=min_r, max_row=max_r, min_col=1, max_col=max_c, values_only=True),
+                    start=min_r,
+                ):
+                    for c_idx, val in enumerate(row_vals, start=1):
+                        if val is not None:
+                            grid[(r_idx, c_idx)] = val
+            for r_idx, row_vals in enumerate(
+                ws_f.iter_rows(min_row=min_r, max_row=max_r, min_col=1, max_col=max_c, values_only=True),
+                start=min_r,
+            ):
+                for c_idx, fval in enumerate(row_vals, start=1):
+                    if (r_idx, c_idx) not in grid and fval is not None:
+                        grid[(r_idx, c_idx)] = fval
+            return grid
 
         def _make_meta(sname: str, *, need_preview: bool) -> dict:
             ws_f = wb_f[sname]
-            if not _is_worksheet(ws_f):
+            zmeta = zip_sheet_info.get(sname, {})
+            if not _is_worksheet(ws_f) or zmeta.get("is_chartsheet"):
                 return {
                     "name": sname,
                     "sheet_type": "chartsheet",
@@ -923,83 +1021,88 @@ def _inspect_excel(
                     "cell_getter": lambda r, c: None,
                 }
 
-            cached_grid = _build_cached_grid(sname)
-            merges = [str(rng) for rng in ws_f.merged_cells.ranges]
-            merge_bounds = [
-                (rng.min_row, rng.max_row, rng.min_col, rng.max_col)
-                for rng in ws_f.merged_cells.ranges
-            ]
+            max_row = ws_f.max_row or zmeta.get("dim_max_row") or 0
+            max_col = ws_f.max_column or zmeta.get("dim_max_col") or 0
+            if (max_row == 0 or max_col == 0) and hasattr(ws_f, "calculate_dimension"):
+                try:
+                    ws_f.calculate_dimension(force=True)
+                except Exception:
+                    pass
+                max_row = ws_f.max_row or max_row or 0
+                max_col = ws_f.max_column or max_col or 0
 
-            formula_count = 0
-            data_max_row = 0
-            data_max_col = 0
-            raw_cells = getattr(ws_f, "_cells", None)
-            if isinstance(raw_cells, dict):
-                for (r_c, c_c), cell in raw_cells.items():
-                    raw = cell.value
-                    if hasattr(raw, "text") and isinstance(raw.text, str):
-                        raw = raw.text
-                    if isinstance(raw, str) and raw.startswith("="):
-                        formula_count += 1
-                    if raw is not None or (r_c, c_c) in cached_grid:
-                        if r_c > data_max_row:
-                            data_max_row = r_c
-                        if c_c > data_max_col:
-                            data_max_col = c_c
-            else:
-                for row in ws_f.iter_rows():
-                    for cell in row:
-                        raw = cell.value
-                        if hasattr(raw, "text") and isinstance(raw.text, str):
-                            raw = raw.text
-                        if isinstance(raw, str) and raw.startswith("="):
-                            formula_count += 1
-                        if raw is not None or (cell.row, cell.column) in cached_grid:
-                            data_max_row = max(data_max_row, cell.row)
-                            data_max_col = max(data_max_col, cell.column)
-
+            merges = list(zmeta.get("merges") or [])
+            merge_bounds = list(zmeta.get("merge_bounds") or [])
             for (_, r2, _, c2) in merge_bounds:
-                data_max_row = max(data_max_row, r2)
-                data_max_col = max(data_max_col, c2)
+                max_row = max(max_row, r2)
+                max_col = max(max_col, c2)
+            formula_count = int(zmeta.get("formula_count") or 0)
 
-            max_row = ws_f.max_row or 0
-            max_col = ws_f.max_column or 0
-            if data_max_row == 0 and max_row > 0:
-                data_max_row = max_row
-
-            def _cell_getter(r: int, c: int, _ws=ws_f, _cg=cached_grid, _rc=raw_cells):
-                val = _cg.get((r, c))
-                if val is not None:
-                    return val
-                if isinstance(_rc, dict):
-                    cell = _rc.get((r, c))
-                    return cell.value if cell is not None else None
-                return _ws.cell(row=r, column=c).value
-
-            preview: list[dict] = []
             if need_preview:
-                scan_max_col = data_max_col if data_max_col > 0 else min(max_col, _MAX_DEFAULT_SLICE_COLS)
-                scan_max_row = data_max_row if data_max_row > 0 else max_row
+                scan_max_col = min(max_col or _MAX_DEFAULT_SLICE_COLS, _MAX_DEFAULT_SLICE_COLS)
+                scan_max_row = min(max_row, 80) if max_row > 0 else 80
+                preview_grid = _stream_grid(sname, 1, scan_max_row, scan_max_col)
+                data_max_col = 0
+                preview: list[dict] = []
                 for r_idx in range(1, scan_max_row + 1):
-                    vals = _trim_preview_values([
-                        _format_cell_value(_cell_getter(r_idx, c_idx), max_cell_len)
+                    row_non_empty = [
+                        _format_cell_value(preview_grid.get((r_idx, c_idx)), max_cell_len)
                         for c_idx in range(1, scan_max_col + 1)
-                    ])
+                    ]
+                    vals = _trim_preview_values(row_non_empty)
                     if vals:
+                        data_max_col = max(data_max_col, len(vals))
                         preview.append({"row": r_idx, "values": vals})
                         if len(preview) >= 5:
                             break
+                return {
+                    "name": sname,
+                    "max_row": max_row,
+                    "max_col": max_col,
+                    "data_max_row": max_row,
+                    "data_max_col": data_max_col if data_max_col > 0 else max_col,
+                    "merges": merges,
+                    "merge_bounds": merge_bounds,
+                    "formula_count": formula_count,
+                    "preview_rows": preview,
+                    "cell_getter": lambda r, c: None,
+                }
+
+            # Slice mode: stream ONLY requested row window & column ceiling
+            req_r_start, req_r_end = _parse_rows_spec(rows_spec, max_row)
+            eff_max_c = min(max_col, _MAX_DEFAULT_SLICE_COLS) if (cols_spec is None and max_col > _MAX_DEFAULT_SLICE_COLS) else max_col
+            _, req_c_end = _parse_cols_spec(cols_spec, eff_max_c)
+            stream_max_r = max(req_r_end, 1)
+            stream_max_c = max(req_c_end, 1)
+
+            slice_grid = _stream_grid(sname, 1, stream_max_r, stream_max_c) if stream_max_r >= req_r_start else {}
+            # Include merge anchors that start above req_r_start when unmerge_fill=True
+            merge_extra: dict[tuple[int, int], object] = {}
+            if unmerge_fill and merge_bounds:
+                for (r1, r2, c1, c2) in merge_bounds:
+                    if not (r2 < req_r_start or r1 > req_r_end):
+                        if (r1, c1) in slice_grid:
+                            merge_extra[(r1, c1)] = slice_grid[(r1, c1)]
+
+            def _cell_getter(r: int, c: int, _sg=slice_grid, _me=merge_extra):
+                if (r, c) in _sg:
+                    return _sg[(r, c)]
+                return _me.get((r, c))
+
+            data_max_col = max((c for (_r, c) in slice_grid), default=0)
+            if data_max_col == 0:
+                data_max_col = max_col
 
             return {
                 "name": sname,
                 "max_row": max_row,
                 "max_col": max_col,
                 "data_max_row": max_row,
-                "data_max_col": data_max_col if data_max_col > 0 else max_col,
+                "data_max_col": data_max_col,
                 "merges": merges,
                 "merge_bounds": merge_bounds,
                 "formula_count": formula_count,
-                "preview_rows": preview,
+                "preview_rows": [],
                 "cell_getter": _cell_getter,
             }
 
@@ -1042,8 +1145,12 @@ def inspect_file(
     max_cell_len: int = 100,
 ) -> dict:
     path, resolved_file = resolve_task_input_path(file_path, "--file")
-    if not path.is_file():
-        raise ValueError(f"Input file not found or not a regular file: {file_path}")
+    try:
+        is_file = path.is_file()
+    except OSError:
+        is_file = False
+    if not is_file:
+        raise ValueError(f"Input file not found or not a regular file: {file_path}{host_desktop_path_hint(file_path)}")
     suffix = path.suffix.lower()
     if suffix in UNSUPPORTED_WPS_SUFFIXES:
         raise ValueError(
@@ -1148,7 +1255,7 @@ def main(argv=None) -> int:
     parser.add_argument("--max-rows", type=int, default=None, help="alias for --rows 1:N")
     parser.add_argument("--unmerge-fill", action="store_true", help="forward-fill merged cell values in slice mode")
     parser.add_argument("--max-cell-len", type=int, default=100, help="truncate single cell preview beyond N chars")
-    parser.add_argument("--max-output-chars", type=int, default=0, help="optional stdout JSON limit (0 = unlimited)")
+    parser.add_argument("--max-output-chars", type=int, default=20000, help="stdout JSON char limit (default: 20000; 0 = unlimited)")
     parser.add_argument("--check", action="store_true", help="run read-only runtime self-check")
 
     args = parser.parse_args(argv)
@@ -1206,10 +1313,33 @@ def main(argv=None) -> int:
         payload = {"status": "ok", "data": data, "message": "inspect ok"}
         if args.max_output_chars and args.max_output_chars > 0:
             encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            if len(encoded) > args.max_output_chars and mode == "summary":
+                for merge_cap, prev_cap, col_cap, str_cap in ((10, 4, 20, 40), (3, 2, 12, 24), (0, 1, 8, 20)):
+                    for sheet_entry in data.get("sheets", []):
+                        if isinstance(sheet_entry.get("merged_cells"), list):
+                            sheet_entry["merged_cells"] = sheet_entry["merged_cells"][:merge_cap]
+                        if isinstance(sheet_entry.get("preview_rows"), list):
+                            trimmed_prev = []
+                            for pr in sheet_entry["preview_rows"][:prev_cap]:
+                                vals = [
+                                    (v[:str_cap] + "...") if isinstance(v, str) and len(v) > str_cap else v
+                                    for v in pr.get("values", [])[:col_cap]
+                                ]
+                                trimmed_prev.append({"row": pr.get("row"), "values": vals})
+                            sheet_entry["preview_rows"] = trimmed_prev
+                    data["summary_compacted"] = True
+                    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+                    if len(encoded) <= args.max_output_chars:
+                        break
             if len(encoded) > args.max_output_chars:
+                dim_hint = (
+                    f" (sheet={data.get('sheet')!r} size={data.get('sheet_max_row')}x{data.get('sheet_max_col')})"
+                    if mode == "slice"
+                    else ""
+                )
                 raise ValueError(
-                    f"Output ({len(encoded)} chars) exceeds --max-output-chars={args.max_output_chars}; "
-                    "narrow --rows/--cols/--range, use --mode summary, or process full tables via run_py.py"
+                    f"Output ({len(encoded)} chars) exceeds --max-output-chars={args.max_output_chars}{dim_hint}; "
+                    "narrow --rows 1:15 --cols A:N, use --mode summary, or process full tables via run_py.py"
                 )
         return _emit(payload, 0)
     except DependencyError as exc:

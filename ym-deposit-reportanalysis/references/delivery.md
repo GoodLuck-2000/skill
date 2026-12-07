@@ -14,11 +14,11 @@
 
 **核心原则：只要有电子表格或提取结果作为交付物产生，必须在 Python 固定交付流程内自动完成校验与归档，不能依赖模型记忆手动复制。**
 
-1. **标准新建 / 编辑 / 转换**：`<skill-root>/scripts/render_xlsx.py`、`<skill-root>/scripts/edit_xlsx.py` 及 `<skill-root>/scripts/run_xlsx_task.py`（`create`、`edit`、`convert`、`deliver`）均会在阶段文件通过校验与 `recalc_audit` 公式检查后，原子发布到 `./<裸文件名>` 并自动调用 `finalize_delivery()` / `archive_delivery()` 完成归档。
+1. **标准新建 / 编辑 / 转换**：`.skills/ym-deposit-reportanalysis/scripts/render_xlsx.py`、`.skills/ym-deposit-reportanalysis/scripts/edit_xlsx.py` 及 `.skills/ym-deposit-reportanalysis/scripts/run_xlsx_task.py`（`create`、`edit`、`convert`、`deliver`）均会在阶段文件通过校验与 `recalc_audit` 公式检查后，原子发布到 `./<裸文件名>` 并自动调用 `finalize_delivery()` / `archive_delivery()` 完成归档。
 2. **自定义 Python 脚本（`openpyxl` / `pandas`）**：
-   - 脚本内直接调用 `<skill-root>/scripts/xlsx_delivery.py` 的 `save_workbook_delivery()`、`save_dataframe_delivery()` 或 `deliver_workbook()`；
+   - 脚本内直接调用 `.skills/ym-deposit-reportanalysis/scripts/xlsx_delivery.py` 的 `save_workbook_delivery()`、`save_dataframe_delivery()` 或 `deliver_workbook()`；
    - 或先写为暂存文件，再通过 `run_xlsx_task.py deliver ./暂存.xlsx "目标.xlsx" --protect-input ./原件.xlsx --remove-staged` 完成重算、校验与自动归档。
-3. **质检 / 重算后同步归档**：`recalc_audit.py --file 目标.xlsx --deliver --protect-input ./原件.xlsx` 或 `recalc.py 目标.xlsx --deliver --protect-input ./原件.xlsx`（仅当 `total_errors == 0` 时归档；有公式错误则拦截不归档）。
+3. **质检 / 重算后同步归档**：`recalc_audit.py --file 目标.xlsx --deliver --protect-input ./原件.xlsx` 或 `recalc.py 目标.xlsx --deliver --protect-input ./原件.xlsx`（仅当 `total_errors == 0` 时归档；有公式错误则拦截不归档）。注意：若已通过第 1、2 项标准入口交付并返回 `verification_done=true` 与 `archive_status`，**禁止再额外运行 `recalc_audit.py`、写脚本逐行打印全表回显，或循环重复做“最终确认”**，精简打印交付核心状态后直接简洁回复用户结束任务（防最后一步上下文过长导致 `summary_output_truncated`）。
 4. **读取结果显式交付**：`read_xlsx.py ./原件.xlsx -o 提取.json --delivery`（不加 `--delivery` 时仅预览/本地提取，不归档）。
 5. **只读预览、预检、排查自检**：不产生交付物，不归档。输入原件、操作 JSON、临时脚本和历史交付物不因存在于 `./` 就归档。
 
@@ -35,20 +35,20 @@
 
 ## 公开交付 API
 
-从已确认的 `<skill-root>/scripts/` 加载 `xlsx_delivery`（在默认任务目录 `./` 中调用）：
+从已确认的 `.skills/ym-deposit-reportanalysis/scripts/` 加载 `xlsx_delivery`（在默认任务目录 `./` 中调用）：
 
 | 模块与交付函数 | 位置参数及核心选项 |
 |---|---|
-| `xlsx_delivery.create_workbook_delivery` | `spec, output`；`protected_inputs=(), recalc=True, recalc_timeout=30, auto_version=False` |
-| `xlsx_delivery.edit_workbook_delivery` | `source, output, spec`；`protected_inputs=(), recalc=True, allow_inherited_errors=False, allow_drop_shapes=False` |
-| `xlsx_delivery.convert_spreadsheet_delivery` | `source, output`；`protected_inputs=(), encoding=None, recalc=True, auto_version=False` |
-| `xlsx_delivery.save_workbook_delivery` | `wb, output`；`protected_inputs=(), source_path=None, recalc=True, allow_inherited_errors=False` |
-| `xlsx_delivery.save_dataframe_delivery` | `data, output`；`protected_inputs=(), index=False, sheet_name="Sheet1", recalc=True` |
-| `xlsx_delivery.deliver_workbook` | `staged_or_output, output=None`；`protected_inputs=(), source_path=None, recalc=True, remove_staged=False` |
+| `xlsx_delivery.create_workbook_delivery` | `spec, output`；`protected_inputs=(), recalc=False, recalc_timeout=30, auto_version=False` |
+| `xlsx_delivery.edit_workbook_delivery` | `source, output, spec`；`protected_inputs=(), recalc=False, allow_inherited_errors=False, allow_drop_shapes=False` |
+| `xlsx_delivery.convert_spreadsheet_delivery` | `source, output`；`protected_inputs=(), encoding=None, recalc=False, auto_version=False` |
+| `xlsx_delivery.save_workbook_delivery` | `wb, output`；`protected_inputs=(), source_path=None, recalc=False, allow_inherited_errors=False` |
+| `xlsx_delivery.save_dataframe_delivery` | `data, output`；`protected_inputs=(), index=False, sheet_name="Sheet1", recalc=False` |
+| `xlsx_delivery.deliver_workbook` | `staged_or_output, output=None`；`protected_inputs=(), source_path=None, recalc=False, remove_staged=False` |
 
 上述所有 API 均：
 1. 拒绝写入 `./` 以外路径或覆盖 `protected_inputs`；
-2. 先在 `./` 暂存，对 Excel 文件执行 ZIP/OOXML 校验及 `recalc.py` 公式重算（有错即抛异常阻断发布与归档）；
+2. 先在 `./` 暂存，执行数十毫秒级 ZIP/OOXML 完整校验与纯 Python 公式错误静态扫描（默认 `recalc=False` 不启动 LibreOffice；显式传 `recalc=True` 时才会执行 `recalc.py` 重算；有错即抛异常阻断发布与归档）；
 3. 原子发布 `./<output>`；
 4. 无条件调用 `finalize_delivery()` 归档至 `./output/{questionId}/<output>` 并做 SHA-256 双端一致性校验（归档失败记录为 `archive_status=failed` 与 `warnings`，不销毁已发布主文件）。
 
@@ -59,13 +59,13 @@
 ## 自检与命令
 
 ```sh
-"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/archive_delivery.py" --check
+".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/archive_delivery.py" --check
 ```
 
 多文件显式归档示例（仅传任务根目录裸文件名与 `--protect-input`）：
 
 ```sh
-"<skill-root>/scripts/.venv/bin/python" -I -B "<skill-root>/scripts/archive_delivery.py" 财务报表.xlsx 报表说明.txt --protect-input ./原件.xlsx
+".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/archive_delivery.py" 财务报表.xlsx 报表说明.txt --protect-input ./原件.xlsx
 ```
 
 ## 路径、保护和状态

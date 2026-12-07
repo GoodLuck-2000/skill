@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 import importlib
+import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -55,13 +56,26 @@ def patch_os_uname() -> None:
 
 def _resolve_venv_python(scripts_dir: Path) -> tuple[Path, Path] | tuple[None, None]:
     venv_root = scripts_dir / ".venv"
-    candidates = [venv_root / "bin" / "python"]
+    candidates = [venv_root / "bin" / "python3", venv_root / "bin" / "python"]
     if os.name == "nt":
-        candidates.append(venv_root / "Scripts" / "python.exe")
+        candidates.extend([venv_root / "Scripts" / "python.exe", venv_root / "Scripts" / "python3.exe"])
     for candidate in candidates:
         if candidate.exists() and (os.name == "nt" or os.access(str(candidate), os.X_OK)):
             return venv_root, candidate
     return None, None
+
+
+def _venv_is_incomplete_for_openpyxl(venv_root: Path) -> bool:
+    """Return True if venv has a real site-packages directory lacking openpyxl while current Python has it."""
+    site_dirs = [p for p in venv_root.glob("lib/python*/site-packages") if p.is_dir()]
+    win_site = venv_root / "Lib" / "site-packages"
+    if win_site.is_dir():
+        site_dirs.append(win_site)
+    if not site_dirs:
+        return False
+    if any((sd / "openpyxl").is_dir() or (sd / "openpyxl.py").is_file() for sd in site_dirs):
+        return False
+    return importlib.util.find_spec("openpyxl") is not None
 
 
 def ensure_venv() -> None:
@@ -84,6 +98,11 @@ def ensure_venv() -> None:
         in_venv = os.path.abspath(sys.prefix) == os.path.abspath(str(venv_root))
 
     if not in_venv and os.path.abspath(sys.executable) != os.path.abspath(str(venv_py)):
+        if _venv_is_incomplete_for_openpyxl(venv_root):
+            sys.stderr.write(
+                "bootstrap-warning: bundled .venv lacks openpyxl; keeping current Python interpreter\n"
+            )
+            return
         os.environ["_XLSX_VENV_BOOTSTRAPPED"] = str(venv_py)
         exec_flags: list[str] = ["-B"]
         os.execv(str(venv_py), [str(venv_py), *exec_flags, *sys.argv])

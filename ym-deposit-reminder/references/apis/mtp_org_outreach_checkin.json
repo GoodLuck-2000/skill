@@ -1,22 +1,14 @@
 {
   "name": "MTP-外拓打卡记录查询接口",
-  "summary": "【MTP模块｜字段暂定，待接口定稿后按desc替换】查询外拓打卡记录数，>0即判定事项8完成",
+  "summary": "【MTP模块】查询外拓打卡记录数，>0即判定事项8完成",
   "service": "mtp",
   "method": "POST",
   "url": "/mtp/org/outreach/checkin-count",
   "params": {},
   "body_type": "json",
   "body": {
-    "orgId": "0088",
-    "queryDate": "2026-11-26"
-  },
-  "response": {
-    "code": 200,
-    "message": "success",
-    "data": {
-      "outreachCheckinCount": 2,
-      "latestCheckinTime": "2026-11-26 09:40:00"
-    }
+    "orgId": "",
+    "queryDate": ""
   },
   "desc": {
     "orgId": "[暂定入参] 必填，动态传，网点机构号",

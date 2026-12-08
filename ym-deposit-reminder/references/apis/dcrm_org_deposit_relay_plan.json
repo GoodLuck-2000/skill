@@ -1,6 +1,6 @@
 {
   "name": "DCRM-存款接力棒指定时间窗口内方案情况接口",
-  "summary": "【DCRM模块｜已按《逻辑及接口说明.md》定稿】查询近7天内存款接力棒做方案数量（ZHDCRMXX6504583052），与资产配置接口任一 >0 判定事项5完成",
+  "summary": "【DCRM模块】查询近7天内存款接力棒做方案数量（ZHDCRMXX6504583052），与资产配置接口任一 >0 判定事项5完成",
   "service": "elyms",
   "method": "POST",
   "url": "/api/skill/v1/ZHDCRMXX6504583052",
@@ -8,33 +8,9 @@
   "body_type": "json",
   "body": {
     "data": {
-      "idUsap": "440019841",
-      "codEimoOrg": "112401"
+      "idUsap": "",
+      "codEimoOrg": ""
     }
-  },
-  "response": {
-    "appId": null,
-    "trCode": null,
-    "trVersion": null,
-    "resCode": "0",
-    "resMessage": null,
-    "errorDescription": null,
-    "responseId": null,
-    "uniqueId": null,
-    "flowNum": 0,
-    "specVersion": "1.0.0",
-    "appIpAddress": null,
-    "appMacAddress": null,
-    "timestamp": null,
-    "nonceString": null,
-    "signType": "HMAC_SM3",
-    "signStamp": null,
-    "encryptType": "RAW",
-    "extension": {},
-    "data": {
-      "count": "0"
-    },
-    "encryptData": null
   },
   "desc": {
     "data.idUsap": "必填，非空，用户的 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取）",

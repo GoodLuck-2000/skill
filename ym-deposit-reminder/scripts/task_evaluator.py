@@ -4,24 +4,29 @@
 ====================================================
 定位：纯粹的业务规则评估与报表渲染层（与底层 HTTP 请求器彻底解耦）。
 
-角色分流与调度逻辑：
-  1. 初始角色探测：先调用 DCRM-精选客户-机构级接口-已联系客户任务数 (dcrm_org_featured_task_count)：
-     - resCode="0" -> 判定为【网点主任】：
-       a) 每次均先调用数据库查询接口 (db_org_daily_task_query) 检查今日十件事是否已有落库记录；
-          只要查到已有记录即直接填充返回 <result><depositForm>[...]</depositForm></result>（不再触发落库；后续补录由前端交互后直接更新入库）；
-       b) 仅当首次查询数据库为空时，才执行后续业务接口采集与判定（复核事项2：contactCount>0 直接完成；<=0 时继调 dcrm_org_featured_manager_stats，
-          若列表中 contactCount 仍均 <=0 再兜底查 dcrm_org_deposit_relay，并调其余机构级接口，
-          判定 1~10 项：事项 1/3/7/9/10 默认 1；事项 2/4/5/6/8 依接口判定），
-          随后调用数据库存储接口 (db_org_daily_task_save) 落库，最终输出 <result><depositForm>[...]</depositForm></result>。
-     - resCode=3200 且 resMessage 含 "当前用户非营销人角色" -> 判定为【客户经理】：
-       按用户提问意图分流：
-       a) 未联系定期到期客户详情（"我今天有哪些定期到期客户需要联系"）->
-          调 dcrm_mgr_deposit_relay_uncontacted，返回 <result><depositRelayForm>[...]</depositRelayForm></result>；
-       b) 精选客户与存款接力棒完成情况（"帮我查询今日精选客户、存款接力棒完成情况"）->
-          调 dcrm_mgr_featured_task_count 与 dcrm_mgr_deposit_relay，返回汇总文案。
+角色分流与调度逻辑（先认角色 -> 再定预设问题 -> 调用对应接口按模板原样输出）：
+  1. 初始角色探测：先调用精选线索机构级接口 ZHDCRMXX7182168734 (dcrm_org_featured_task_count)：
+     - resCode="0" -> 确定角色为【网点主任】；
+     - resCode=3200 且 resMessage 含 "当前用户非营销人角色" -> 确定角色为【客户经理】；
      - resCode=3200 且为 "找不到eimo机构号对应dcrm机构号" / "错误的员工号" 等其他错误 ->
-       终止后续流程，输出 "上送用户信息有误，请重试"。
-  2. 运行时公共参数：优先从环境变量 ROUTER_CONFIG_VARIABLES（commonParam 同级）自动提取
+       直接终止后续流程，输出 "员工或机构信息有误，请稍后重试。"。
+  2. 角色确定后，匹配用户预设问题（支持近义问法与 --intent）：
+     - [网点主任 + 十件事] (ten_tasks / auto 默认):
+       保持原有十件事逻辑：先查 db_org_daily_task_query，命中直接返回；仅首次为空时采集 1~10 项并调 db_org_daily_task_save 落库，
+       输出 <result><depositForm>[...]</depositForm></result>。
+     - [网点主任 / 客户经理 + 定期到期未联系客户详情] (deposit_relay_uncontacted):
+       调 ZHDCRMXX1970371710 (dcrm_mgr_deposit_relay_uncontacted)，输出 <result><depositRelayForm>[...]</depositRelayForm></result>。
+     - [网点主任 / 客户经理 + 个人精选客户完成情况] (personal_featured):
+       调 ZHDCRMXX9804572076 (dcrm_mgr_featured_task_count)，输出 "您今日总精选客户任务数为x，已联系精选客户任务数为x"。
+     - [网点主任 / 客户经理 + 个人存款接力棒完成情况] (personal_deposit_relay):
+       调 ZHDCRMXX9538096809 (dcrm_mgr_deposit_relay)，输出 "您今日到期已联系线索数为x，到期金额汇总为x万元"。
+     - [网点主任 + xx机构下所有客户经理精选客户完成情况] (org_featured):
+       直接复用探测接口 ZHDCRMXX7182168734 (dcrm_org_featured_task_count) 结果，
+       输出 "您所在机构今日总精选客户任务数为x，已联系精选客户任务数为x"。
+     - [网点主任 + xx机构下所有客户经理存款接力棒完成情况] (org_deposit_relay):
+       调 ZHDCRMXX2659922844 (dcrm_org_deposit_relay)，输出 "您所在机构今日到期已联系线索数为x，到期金额汇总为x万元"。
+     - 兼容两项一起问（personal_summary / org_summary）：按以上标准话术并列两行输出。
+  3. 运行时公共参数：优先从环境变量 ROUTER_CONFIG_VARIABLES（commonParam 同级）自动提取
      questionId、usap（用户号 -> 映射 idUsap/usap/staffId）与 eimoOrgNo（用户机构号 -> 映射 codEimoOrg/eimoOrgNo/orgId）。
 
 注：当前各接口请求/响应字段名为暂定命名（均标注 `# TODO(接口定稿)`），待后端定稿后按需替换即可。
@@ -43,11 +48,18 @@ from typing import Any, Dict, List, Optional, Tuple
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from _bootstrap import ensure_venv
+
+ensure_venv()
+
 from router_config import resolve_runtime_params
 
 SKILL_ROOT = Path(__file__).resolve().parent.parent
 API_CALLER_PATH = Path(__file__).resolve().parent / "api_caller.py"
 DEFAULT_APIS_DIR = SKILL_ROOT / "references" / "apis"
+
+MSG_INVALID_USER_OR_ORG = "员工或机构信息有误，请稍后重试。"
+MSG_PERMISSION_DENIED = "您当前角色无法查询相关内容，请联系对应角色人员使用。"
 
 # ------------------------------------------------------------------------------
 # 接口 api_id 常量定义（英文文件名与 references/apis/<api_id>.json 一一对应）
@@ -55,9 +67,9 @@ DEFAULT_APIS_DIR = SKILL_ROOT / "references" / "apis"
 API_ORG_DEPOSIT_RELAY = "dcrm_org_deposit_relay"                     # DCRM-存款接力棒-机构级接口
 API_ORG_FEATURED_TASKS = "dcrm_org_featured_task_count"              # DCRM-精选客户-机构级接口-已联系客户任务数
 API_ORG_FEATURED_MANAGERS = "dcrm_org_featured_manager_stats"        # DCRM-精选客户-机构级接口-客户经理每人已联系
-API_MGR_DEPOSIT_RELAY = "dcrm_mgr_deposit_relay"                     # DCRM-存款接力棒-客户经理级接口
-API_MGR_DEPOSIT_RELAY_UNCONTACTED = "dcrm_mgr_deposit_relay_uncontacted"  # DCRM-存款接力棒-客户经理级未联系客户详情接口
-API_MGR_FEATURED_TASKS = "dcrm_mgr_featured_task_count"              # DCRM-精选客户-客户经理级接口-已联系客户任务数
+API_MGR_DEPOSIT_RELAY = "dcrm_mgr_deposit_relay"                     # DCRM-存款接力棒-个人级接口（网点主任/客户经理通用）
+API_MGR_DEPOSIT_RELAY_UNCONTACTED = "dcrm_mgr_deposit_relay_uncontacted"  # DCRM-存款接力棒-未联系客户详情接口（网点主任/客户经理通用）
+API_MGR_FEATURED_TASKS = "dcrm_mgr_featured_task_count"              # DCRM-精选客户-个人级接口-已联系客户任务数（网点主任/客户经理通用）
 API_ORG_RELAY_PLAN = "dcrm_org_deposit_relay_plan"                   # DCRM-存款接力棒指定时间窗口内方案情况接口
 API_ORG_AI_COACH = "dcrm_ym_org_ai_coach_usage"                      # DCRM-YM-智能体陪练使用次数查询接口
 API_ORG_OUTREACH = "mtp_org_outreach_checkin"                        # MTP-外拓打卡记录查询接口（暂定）
@@ -67,11 +79,12 @@ API_DB_TASK_QUERY = "db_org_daily_task_query"                        # 网点每
 API_DB_TASK_SAVE = "db_org_daily_task_save"                          # 网点每日必办十件事-数据库存储落库接口（暂定）
 
 PROBE_APIS = (API_ORG_FEATURED_TASKS,)
-MANAGER_ONLY_APIS = (
+PERSONAL_LEVEL_APIS = (
     API_MGR_DEPOSIT_RELAY,
     API_MGR_FEATURED_TASKS,
     API_MGR_DEPOSIT_RELAY_UNCONTACTED,
 )
+MANAGER_ONLY_APIS = PERSONAL_LEVEL_APIS
 DIRECTOR_BASE_APIS = (
     API_ORG_AI_COACH,
     API_ORG_ASSET_ALLOC,
@@ -312,6 +325,7 @@ def invoke_api_caller_by_spec(
 
     cmd = [
         sys.executable,
+        "-B",
         str(API_CALLER_PATH),
         "--api-id",
         api_id,
@@ -406,13 +420,10 @@ def fetch_spec_api(
     api_id: str,
     apis_dir: Path,
     context_params: Optional[Dict[str, Any]] = None,
-    force_mock: bool = False,
-    allow_fallback: bool = False,
     ssl_verify_override: Optional[str] = None,
     timeout: float = 15.0,
-    mock_override_response: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """读取单接口 JSON 规范并委托 `api_caller.py` 执行请求（支持 `--mock` 与显式降级）。"""
+    """读取单接口 JSON 规范并委托 `api_caller.py` 发起真实 HTTP 请求（严禁回退样例数据）。"""
     spec_path = apis_dir / f"{api_id}.json"
     if not spec_path.is_file():
         return {
@@ -426,27 +437,6 @@ def fetch_spec_api(
 
     spec = json.loads(spec_path.read_text(encoding="utf-8"))
     final_body = inject_context_params(spec.get("body", {}), context_params)
-    fallback_response = mock_override_response if mock_override_response is not None else spec.get("response", {})
-
-    if force_mock:
-        biz_ok, biz_msg = _check_business_code(fallback_response)
-        if not biz_ok:
-            return {
-                "success": False,
-                "status_code": 200,
-                "data": fallback_response,
-                "error_type": "BUSINESS_ERROR",
-                "error_message": biz_msg,
-                "is_mock": True,
-                "note": "离线 Mock 模式",
-            }
-        return {
-            "success": True,
-            "status_code": 200,
-            "data": fallback_response,
-            "is_mock": True,
-            "note": "离线 Mock 模式",
-        }
 
     if _is_spec_unconfigured(spec, apis_dir):
         return {
@@ -488,21 +478,12 @@ def fetch_spec_api(
             if not api_res["success"] and api_res.get("error_type") == "DEPENDENCY_ERROR":
                 raise RuntimeError(api_res.get("error_message") or "DEPENDENCY_ERROR: 缺少运行依赖")
 
-    if not api_res["success"] and allow_fallback:
-        return {
-            "success": True,
-            "status": "degraded",
-            "status_code": api_res.get("status_code", 0),
-            "data": fallback_response,
-            "is_mock": True,
-            "original_error": api_res.get("error_message", ""),
-        }
-
     return api_res
 
 
 def _degraded_tag(api_res: Dict[str, Any]) -> str:
-    return " [降级数据]" if (api_res.get("is_mock") and api_res.get("status") == "degraded") else ""
+    del api_res
+    return ""
 
 
 def _make_task_result(
@@ -786,7 +767,7 @@ def generate_director_markdown_report(
 
 
 def generate_deposit_relay_form_result(relay_uncontacted_res: Dict[str, Any]) -> str:
-    """生成客户经理视角的未联系定期到期客户详情表单：<result><depositRelayForm>[...]</depositRelayForm></result>。"""
+    """生成未联系定期到期客户详情表单：<result><depositRelayForm>[...]</depositRelayForm></result>。"""
     items: List[Dict[str, str]] = []
     if relay_uncontacted_res and relay_uncontacted_res.get("success"):
         payload = _extract_data_payload(relay_uncontacted_res)
@@ -801,7 +782,7 @@ def generate_deposit_relay_form_result(relay_uncontacted_res: Dict[str, Any]) ->
         for rec in records:
             if not isinstance(rec, dict):
                 continue
-            lvl = rec.get("crbalLvl") or rec.get("crbballLv") or rec.get("crbalLvI") or rec.get("crbalLv") or ""
+            lvl = rec.get("crbalLvl") or ""
             name = rec.get("custName") or ""
             items.append({
                 "crbalLvl": str(lvl),
@@ -810,66 +791,157 @@ def generate_deposit_relay_form_result(relay_uncontacted_res: Dict[str, Any]) ->
     return f"<result><depositRelayForm>{json.dumps(items, ensure_ascii=False, indent=2)}</depositRelayForm></result>"
 
 
-def generate_manager_markdown_report(
-    relay_res: Dict[str, Any],
-    featured_res: Dict[str, Any],
-    org_name: str,
-    staff_id: str,
-    query_date: str,
-) -> str:
-    """生成客户经理视角的精选线索与存款接力棒完成情况汇总。"""
-    lines = [
-        "### 📋 【客户经理今日触客进展】",
-        f"> **角色识别**：客户经理 &nbsp;|&nbsp; **机构**：{org_name} &nbsp;|&nbsp; **工号**：{staff_id} &nbsp;|&nbsp; **日期**：{query_date}",
-        "",
-    ]
+def _format_wan_yuan(raw_crbal: Any) -> str:
+    """将到期金额汇总格式化为 'x万元'（空/null 统一显示为 '0万元'）。"""
+    if raw_crbal is None:
+        return "0万元"
+    text = str(raw_crbal).strip()
+    if not text or text.lower() == "null":
+        return "0万元"
+    if text.endswith(("万元", "元")):
+        return text
+    return f"{text}万元"
 
-    if featured_res.get("success"):
+
+def format_featured_report(featured_res: Dict[str, Any], *, is_org: bool = False) -> str:
+    """按预设话术输出个人级 (ZHDCRMXX9804572076) 或机构级 (ZHDCRMXX7182168734) 精选客户完成情况。"""
+    prefix = "您所在机构" if is_org else "您"
+    if featured_res and featured_res.get("success"):
         d = _extract_data_dict(featured_res)
         if "contactCount" in d or "allCount" in d:
             done_cnt = int(_to_number(d.get("contactCount", 0)))
             all_cnt = int(_to_number(d.get("allCount", done_cnt)))
-            lines.append(
-                f"1. **精选线索**：今日总精选客户任务数为 **{all_cnt}**，已联系精选客户任务数为 **{done_cnt}**。{_degraded_tag(featured_res)}"
-            )
         else:
             done_cnt = int(_to_number(d.get("contactedFeaturedTaskCount", 0)))
             pending_cnt = int(_to_number(d.get("pendingFeaturedTaskCount", 0)))
             all_cnt = done_cnt + pending_cnt
-            lines.append(
-                f"1. **精选线索**：今日总精选客户任务数为 **{all_cnt}**，已联系精选客户任务数为 **{done_cnt}**。{_degraded_tag(featured_res)}"
-            )
-    else:
-        lines.append("1. **精选线索**：今日总精选客户任务数与已联系精选客户任务数暂未查询到有效记录。")
+        return f"{prefix}今日总精选客户任务数为{all_cnt}，已联系精选客户任务数为{done_cnt}"
+    return f"{prefix}今日精选客户完成情况暂未查询到有效记录"
 
-    if relay_res.get("success"):
+
+def format_deposit_relay_report(relay_res: Dict[str, Any], *, is_org: bool = False) -> str:
+    """按预设话术输出个人级 (ZHDCRMXX9538096809) 或机构级 (ZHDCRMXX2659922844) 存款接力棒完成情况。"""
+    prefix = "您所在机构" if is_org else "您"
+    if relay_res and relay_res.get("success"):
         d = _extract_data_dict(relay_res)
-        num = int(_to_number(d.get("num", d.get("handledCount", 0))))
-        total_crbal = d.get("totalCrbal")
-        crbal_str = str(total_crbal).strip() if total_crbal is not None and str(total_crbal).strip() else "暂无"
-        lines.append(
-            f"2. **存款接力棒**：今日到期已联系线索数为 **{num}**，到期金额汇总为 **{crbal_str}**。{_degraded_tag(relay_res)}"
-        )
-    else:
-        lines.append("2. **存款接力棒**：今日到期已联系线索数与到期金额汇总暂未查询到有效记录。")
+        num = int(_to_number(d.get("num", d.get("handledCount", d.get("todayContactedCustomerCount", 0)))))
+        crbal_str = _format_wan_yuan(d.get("totalCrbal"))
+        return f"{prefix}今日到期已联系线索数为{num}，到期金额汇总为{crbal_str}"
+    return f"{prefix}今日存款接力棒完成情况暂未查询到有效记录"
 
-    return "\n".join(lines)
+
+def generate_personal_summary_report(
+    relay_res: Dict[str, Any],
+    featured_res: Dict[str, Any],
+    org_name: str = "",
+    staff_id: str = "",
+    query_date: str = "",
+    role_label: str = "",
+    *,
+    is_org: bool = False,
+) -> str:
+    """并列输出精选客户与存款接力棒两项标准话术（不含用户角色）。"""
+    del org_name, staff_id, query_date, role_label
+    return "\n".join([
+        format_featured_report(featured_res, is_org=is_org),
+        format_deposit_relay_report(relay_res, is_org=is_org),
+    ])
+
+
+generate_manager_markdown_report = generate_personal_summary_report
 
 
 def detect_user_intent(question: str = "", explicit_intent: str = "auto") -> str:
-    """根据用户提问文本或显式 --intent 识别业务问题意图。"""
+    """根据显式 --intent 或自然语言提问语义识别业务问题意图（覆盖全部个人级与机构级预设问题）。"""
     if explicit_intent and explicit_intent != "auto":
-        return explicit_intent
+        return "personal_summary" if explicit_intent == "manager_summary" else explicit_intent
     q = (question or "").strip()
     if not q:
         return "auto"
-    if any(k in q for k in ("定期到期", "需要联系", "未联系", "待联系", "客户详情", "客户明细", "有哪些")) and "十件事" not in q:
-        return "deposit_relay_uncontacted"
-    if any(k in q for k in ("十件事", "必办")):
+
+    norm = re.sub(r"[\s，。？！、,.?!：:；;“”\"'‘’（）()]+", "", q).lower()
+
+    # 1. 必办十件事
+    if any(k in norm for k in ("十件事", "10件事", "十项", "10项", "必办", "红字网点", "depositform")):
         return "ten_tasks"
-    if any(k in q for k in ("精选", "接力棒", "完成情况")):
-        return "manager_summary"
+
+    # 2. 定期到期未联系客户名单详情
+    uncontacted_action_markers = (
+        "未联系", "待联系", "没联系", "还没联系", "尚未联系", "未触达", "待触达",
+        "未跟进", "待跟进", "待回访", "需要联系", "要联系", "联系谁", "回访谁",
+        "找谁", "给谁打", "名单", "列表", "明细", "详情", "depositrelayform",
+    )
+    uncontacted_subject_markers = ("定期", "到期", "存单", "客户", "接力棒", "有哪些", "哪几个", "哪几位", "谁")
+    if any(a in norm for a in uncontacted_action_markers) and any(s in norm for s in uncontacted_subject_markers):
+        return "deposit_relay_uncontacted"
+    if any(p in norm for p in ("有哪些定期", "哪些定期", "哪些到期", "哪些客户", "定期有哪些", "到期有哪些")):
+        return "deposit_relay_uncontacted"
+
+    # 判断是否指定“机构/所有客户经理”口径
+    is_org_scope = (
+        any(m in norm for m in (
+            "所有客户经理", "全部客户经理", "全行", "全网点", "机构下", "本机构",
+            "所在机构", "网点下", "支行下", "全辖", "客户经理的", "每名客户经理",
+            "每位客户经理", "全体客户经理", "各客户经理", "机构整体", "机构精选", "机构存款",
+        ))
+        or bool(re.search(r"[a-z0-9\u4e00-\u9fa5]{1,12}(机构|支行|网点)(下|内|所有|全部|今日|的)?", norm))
+    )
+
+    has_featured = any(k in norm for k in ("精选",))
+    has_relay = any(k in norm for k in ("接力棒", "定期到期已联系"))
+
+    # 3. 精选客户 与 存款接力棒：区分单问 vs 合问、机构级 vs 个人级
+    if has_featured and has_relay:
+        return "org_summary" if is_org_scope else "personal_summary"
+    if has_featured:
+        return "org_featured" if is_org_scope else "personal_featured"
+    if has_relay:
+        return "org_deposit_relay" if is_org_scope else "personal_deposit_relay"
+
+    # 4. 泛化网点完成情况归入十件事；泛化触客/金额问句归入对应个人级查询
+    if any(k in norm for k in ("网点", "支行", "每日")) and not any(k in norm for k in ("定期", "到期")):
+        return "ten_tasks"
+
+    if any(k in norm for k in ("金额", "到期金额")):
+        return "org_deposit_relay" if is_org_scope else "personal_deposit_relay"
+
+    if any(k in norm for k in ("已联系", "触客", "触达", "多少客户", "多少户", "多少个", "完成情况", "完成度")):
+        return "org_summary" if is_org_scope else "personal_summary"
+
+    if any(k in norm for k in ("定期", "到期")):
+        return "deposit_relay_uncontacted"
+
     return "auto"
+
+
+def resolve_effective_intent(role_kind: str, resolved_intent: str) -> str:
+    """角色确定后，结合识别到的问题意图确定最终执行分支（客户经理越权问机构级或十件事时返回无权限）。"""
+    if resolved_intent == "deposit_relay_uncontacted":
+        return "deposit_relay_uncontacted"
+
+    if role_kind == "director":
+        if resolved_intent in (
+            "personal_featured",
+            "personal_deposit_relay",
+            "org_featured",
+            "org_deposit_relay",
+            "personal_summary",
+            "org_summary",
+            "ten_tasks",
+        ):
+            return resolved_intent
+        if resolved_intent == "manager_summary":
+            return "personal_summary"
+        return "ten_tasks"
+
+    # 客户经理仅可执行个人级三个分支；误问机构级或十件事时统一返回无权限提示
+    if resolved_intent in ("ten_tasks", "org_featured", "org_deposit_relay", "org_summary"):
+        return "permission_denied"
+    if resolved_intent == "personal_featured":
+        return "personal_featured"
+    if resolved_intent == "personal_deposit_relay":
+        return "personal_deposit_relay"
+    return "personal_summary"
 
 
 def _extract_envelope_status(api_res: Dict[str, Any]) -> Tuple[Optional[str], str]:
@@ -1030,12 +1102,229 @@ def _unwrap_response_payload(raw_payload: Any) -> Dict[str, Any]:
     return {"success": True, "status_code": 200, "data": raw_payload, "is_mock": False}
 
 
+def _run_personal_uncontacted_flow(
+    apis_dir: Path,
+    context_params: Dict[str, Any],
+    runtime_ctx_summary: Dict[str, Any],
+    probe_res: Dict[str, Any],
+    role_label: str,
+    *,
+    ssl_verify_override: Optional[str],
+    timeout: float,
+) -> Dict[str, Any]:
+    """网点主任与客户经理共用的定期到期未联系客户详情查询分支 (ZHDCRMXX1970371710)。"""
+    r_uncontacted = fetch_spec_api(
+        API_MGR_DEPOSIT_RELAY_UNCONTACTED,
+        apis_dir,
+        context_params=context_params,
+        ssl_verify_override=ssl_verify_override,
+        timeout=timeout,
+    )
+    if _classify_featured_probe_role(r_uncontacted) == "invalid_input":
+        prompt_msg = MSG_INVALID_USER_OR_ORG
+        return {
+            "ok": False,
+            "handled_prompt": True,
+            "error_type": "INVALID_INPUT_INFO",
+            "role": role_label,
+            "intent": "deposit_relay_uncontacted",
+            "runtime_context": runtime_ctx_summary,
+            "probe": {API_ORG_FEATURED_TASKS: probe_res},
+            "personal_apis": {API_MGR_DEPOSIT_RELAY_UNCONTACTED: r_uncontacted},
+            "markdown": prompt_msg,
+            "output": prompt_msg,
+        }
+    relay_form = generate_deposit_relay_form_result(r_uncontacted)
+    return {
+        "ok": True,
+        "role": role_label,
+        "intent": "deposit_relay_uncontacted",
+        "runtime_context": runtime_ctx_summary,
+        "probe": {API_ORG_FEATURED_TASKS: probe_res},
+        "personal_apis": {API_MGR_DEPOSIT_RELAY_UNCONTACTED: r_uncontacted},
+        "deposit_relay_form": relay_form,
+        "markdown": relay_form,
+        "output": relay_form,
+    }
+
+
+def _run_featured_only_flow(
+    apis_dir: Path,
+    context_params: Dict[str, Any],
+    runtime_ctx_summary: Dict[str, Any],
+    probe_res: Dict[str, Any],
+    role_label: str,
+    *,
+    is_org: bool,
+    ssl_verify_override: Optional[str],
+    timeout: float,
+) -> Dict[str, Any]:
+    """查询精选客户完成情况（个人级调 ZHDCRMXX9804572076；机构级直接复用探测结果 ZHDCRMXX7182168734）。"""
+    if is_org:
+        target_api = API_ORG_FEATURED_TASKS
+        r_featured = probe_res
+        intent_name = "org_featured"
+    else:
+        target_api = API_MGR_FEATURED_TASKS
+        r_featured = fetch_spec_api(
+            API_MGR_FEATURED_TASKS,
+            apis_dir,
+            context_params=context_params,
+            ssl_verify_override=ssl_verify_override,
+            timeout=timeout,
+        )
+        intent_name = "personal_featured"
+
+    if _classify_featured_probe_role(r_featured) == "invalid_input":
+        prompt_msg = MSG_INVALID_USER_OR_ORG
+        return {
+            "ok": False,
+            "handled_prompt": True,
+            "error_type": "INVALID_INPUT_INFO",
+            "role": role_label,
+            "intent": intent_name,
+            "runtime_context": runtime_ctx_summary,
+            "probe": {API_ORG_FEATURED_TASKS: probe_res},
+            "apis": {target_api: r_featured},
+            "markdown": prompt_msg,
+            "output": prompt_msg,
+        }
+
+    text = format_featured_report(r_featured, is_org=is_org)
+    return {
+        "ok": True,
+        "role": role_label,
+        "intent": intent_name,
+        "runtime_context": runtime_ctx_summary,
+        "probe": {API_ORG_FEATURED_TASKS: probe_res},
+        "apis": {target_api: r_featured},
+        "markdown": text,
+        "output": text,
+    }
+
+
+def _run_deposit_relay_only_flow(
+    apis_dir: Path,
+    context_params: Dict[str, Any],
+    runtime_ctx_summary: Dict[str, Any],
+    probe_res: Dict[str, Any],
+    role_label: str,
+    *,
+    is_org: bool,
+    ssl_verify_override: Optional[str],
+    timeout: float,
+) -> Dict[str, Any]:
+    """查询存款接力棒完成情况（个人级调 ZHDCRMXX9538096809；机构级调 ZHDCRMXX2659922844）。"""
+    target_api = API_ORG_DEPOSIT_RELAY if is_org else API_MGR_DEPOSIT_RELAY
+    intent_name = "org_deposit_relay" if is_org else "personal_deposit_relay"
+    r_relay = fetch_spec_api(
+        target_api,
+        apis_dir,
+        context_params=context_params,
+        ssl_verify_override=ssl_verify_override,
+        timeout=timeout,
+    )
+    if _classify_featured_probe_role(r_relay) == "invalid_input":
+        prompt_msg = MSG_INVALID_USER_OR_ORG
+        return {
+            "ok": False,
+            "handled_prompt": True,
+            "error_type": "INVALID_INPUT_INFO",
+            "role": role_label,
+            "intent": intent_name,
+            "runtime_context": runtime_ctx_summary,
+            "probe": {API_ORG_FEATURED_TASKS: probe_res},
+            "apis": {target_api: r_relay},
+            "markdown": prompt_msg,
+            "output": prompt_msg,
+        }
+
+    text = format_deposit_relay_report(r_relay, is_org=is_org)
+    return {
+        "ok": True,
+        "role": role_label,
+        "intent": intent_name,
+        "runtime_context": runtime_ctx_summary,
+        "probe": {API_ORG_FEATURED_TASKS: probe_res},
+        "apis": {target_api: r_relay},
+        "markdown": text,
+        "output": text,
+    }
+
+
+def _run_combined_summary_flow(
+    apis_dir: Path,
+    context_params: Dict[str, Any],
+    runtime_ctx_summary: Dict[str, Any],
+    probe_res: Dict[str, Any],
+    role_label: str,
+    *,
+    is_org: bool,
+    ssl_verify_override: Optional[str],
+    timeout: float,
+) -> Dict[str, Any]:
+    """兼容同时询问精选客户与存款接力棒完成情况的组合汇总分支。"""
+    if is_org:
+        featured_api = API_ORG_FEATURED_TASKS
+        relay_api = API_ORG_DEPOSIT_RELAY
+        intent_name = "org_summary"
+        r_featured = probe_res
+    else:
+        featured_api = API_MGR_FEATURED_TASKS
+        relay_api = API_MGR_DEPOSIT_RELAY
+        intent_name = "personal_summary"
+        r_featured = fetch_spec_api(
+            featured_api,
+            apis_dir,
+            context_params=context_params,
+            ssl_verify_override=ssl_verify_override,
+            timeout=timeout,
+        )
+
+    r_relay = fetch_spec_api(
+        relay_api,
+        apis_dir,
+        context_params=context_params,
+        ssl_verify_override=ssl_verify_override,
+        timeout=timeout,
+    )
+    if (
+        _classify_featured_probe_role(r_featured) == "invalid_input"
+        or _classify_featured_probe_role(r_relay) == "invalid_input"
+    ):
+        prompt_msg = MSG_INVALID_USER_OR_ORG
+        return {
+            "ok": False,
+            "handled_prompt": True,
+            "error_type": "INVALID_INPUT_INFO",
+            "role": role_label,
+            "intent": intent_name,
+            "runtime_context": runtime_ctx_summary,
+            "probe": {API_ORG_FEATURED_TASKS: probe_res},
+            "apis": {relay_api: r_relay, featured_api: r_featured},
+            "markdown": prompt_msg,
+            "output": prompt_msg,
+        }
+    text = generate_personal_summary_report(
+        relay_res=r_relay,
+        featured_res=r_featured,
+        is_org=is_org,
+    )
+    return {
+        "ok": True,
+        "role": role_label,
+        "intent": intent_name,
+        "runtime_context": runtime_ctx_summary,
+        "probe": {API_ORG_FEATURED_TASKS: probe_res},
+        "apis": {relay_api: r_relay, featured_api: r_featured},
+        "markdown": text,
+        "output": text,
+    }
+
+
 def run_role_aware_workflow(
     apis_dir: Path,
     context_params: Dict[str, Any],
-    force_mock: bool = False,
-    mock_role: str = "auto",
-    allow_fallback: bool = False,
     ssl_verify_override: Optional[str] = None,
     timeout: float = 15.0,
     record_id: str = "",
@@ -1043,39 +1332,20 @@ def run_role_aware_workflow(
     question: str = "",
 ) -> Dict[str, Any]:
     """
-    执行完整角色、问题意图与数据库缓存落库分流流程：
-      Step 1: 探测 DCRM-精选客户-机构级接口-已联系客户任务数 (dcrm_org_featured_task_count)
-        - resCode=3200 且 resMessage 含 "当前用户非营销人角色" -> 客户经理：
-          * 若问题/意图为查询未联系定期到期客户详情 (deposit_relay_uncontacted) ->
-            调用 ZHDCRMXX1970371710 返回 <result><depositRelayForm>[...]</depositRelayForm></result>
-          * 若为查询精选客户/存款接力棒完成情况 (manager_summary 或默认) ->
-            调用 ZHDCRMXX9804572076 + ZHDCRMXX9538096809 返回汇总文案
-        - resCode=3200 且为 "找不到eimo机构号对应dcrm机构号" / "错误的员工号" 等其他错误 ->
-          直接终止后续流程，输出 "上送用户信息有误，请重试"
-        - resCode="0" -> 网点主任：
-          a) 每次均先调数据库查询接口 (db_org_daily_task_query) 查今日十件事记录；命中则直接按库内结果输出，不再重算或再次落库；
-          b) 仅当首次查询数据库为空时，才采集并判定各业务接口（事项2依精选客户机构总数 -> 客户经理明细 -> 存款接力棒有序核对），
-             随后调用数据库存储接口 (db_org_daily_task_save) 执行一次落库，最终返回 <result><depositForm>[...]</depositForm></result>。
+    先探测确定用户角色，再匹配预设问题（或近义问法）调用对应真实接口按模板原样返回：
+      Step 1: 探测精选线索机构级接口 ZHDCRMXX7182168734 (dcrm_org_featured_task_count)
+        - resCode="0" -> 网点主任（可用全部分支）
+        - resCode=3200 且 resMessage 含 "当前用户非营销人角色" -> 客户经理（可用个人级 3 分支）
+        - 其他 resCode=3200（如找不到机构号/错误员工号）-> 直接终止并输出 "员工或机构信息有误，请稍后重试。"
+      Step 2: 角色确定后按问题意图分流（ten_tasks / deposit_relay_uncontacted /
+              personal_featured / personal_deposit_relay / org_featured / org_deposit_relay /
+              personal_summary / org_summary）。
     """
     resolved_intent = detect_user_intent(question, intent)
 
-    probe_mock_manager = {
-        "resCode": 3200,
-        "resMessage": "当前用户非营销人角色",
-        "data": None,
-    }
-    probe_mock_error = {
-        "resCode": 3200,
-        "resMessage": "错误的员工号",
-        "data": None,
-    }
-    director_mock_overrides: Dict[str, Dict[str, Any]] = {
-        API_ORG_OUTREACH: {"code": 200, "message": "success", "data": {"outreachCheckinCount": 0, "latestCheckinTime": ""}},
-    }
-
     org_name = str(context_params.get("orgName") or "").strip()
-    org_id = str(context_params.get("orgId") or "0088")
-    sso_id = str(context_params.get("staffId") or "10086")
+    org_id = str(context_params.get("orgId") or "").strip()
+    sso_id = str(context_params.get("staffId") or "").strip()
     query_date = str(context_params.get("queryDate") or date.today().isoformat())
     display_org = org_name or org_id
 
@@ -1091,8 +1361,8 @@ def run_role_aware_workflow(
         "intent": resolved_intent,
     }
 
-    if not force_mock and (not context_params.get("idUsap") or not context_params.get("codEimoOrg")):
-        prompt_msg = "上送用户信息有误，请重试"
+    if not context_params.get("idUsap") or not context_params.get("codEimoOrg"):
+        prompt_msg = MSG_INVALID_USER_OR_ORG
         return {
             "ok": False,
             "handled_prompt": True,
@@ -1103,28 +1373,18 @@ def run_role_aware_workflow(
             "output": prompt_msg,
         }
 
-    probe_mock_override = None
-    if force_mock:
-        if mock_role == "manager":
-            probe_mock_override = probe_mock_manager
-        elif mock_role == "error":
-            probe_mock_override = probe_mock_error
-
     r_probe_featured = fetch_spec_api(
         API_ORG_FEATURED_TASKS,
         apis_dir,
         context_params=context_params,
-        force_mock=force_mock,
-        allow_fallback=allow_fallback,
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
-        mock_override_response=probe_mock_override,
     )
     role_kind = _classify_featured_probe_role(r_probe_featured)
 
     # 异常情况：找不到 eimo 机构号对应 dcrm 机构号 / 错误的员工号等
     if role_kind == "invalid_input":
-        prompt_msg = "上送用户信息有误，请重试"
+        prompt_msg = MSG_INVALID_USER_OR_ORG
         return {
             "ok": False,
             "handled_prompt": True,
@@ -1149,114 +1409,83 @@ def run_role_aware_workflow(
             "output": prompt_msg,
         }
 
-    # 分支 A：客户经理（resCode=3200 且 resMessage="当前用户非营销人角色"）
-    if role_kind == "manager":
-        # 【1】未联系定期到期客户详情查询 -> <result><depositRelayForm>[...]</depositRelayForm></result>
-        if resolved_intent == "deposit_relay_uncontacted":
-            r_uncontacted = fetch_spec_api(
-                API_MGR_DEPOSIT_RELAY_UNCONTACTED,
-                apis_dir,
-                context_params=context_params,
-                force_mock=force_mock,
-                allow_fallback=allow_fallback,
-                ssl_verify_override=ssl_verify_override,
-                timeout=timeout,
-            )
-            if _classify_featured_probe_role(r_uncontacted) == "invalid_input":
-                prompt_msg = "上送用户信息有误，请重试"
-                return {
-                    "ok": False,
-                    "handled_prompt": True,
-                    "error_type": "INVALID_INPUT_INFO",
-                    "role": "客户经理",
-                    "intent": resolved_intent,
-                    "runtime_context": runtime_ctx_summary,
-                    "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
-                    "manager_apis": {API_MGR_DEPOSIT_RELAY_UNCONTACTED: r_uncontacted},
-                    "markdown": prompt_msg,
-                    "output": prompt_msg,
-                }
-            relay_form = generate_deposit_relay_form_result(r_uncontacted)
-            return {
-                "ok": True,
-                "role": "客户经理",
-                "intent": resolved_intent,
-                "runtime_context": runtime_ctx_summary,
-                "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
-                "manager_apis": {API_MGR_DEPOSIT_RELAY_UNCONTACTED: r_uncontacted},
-                "deposit_relay_form": relay_form,
-                "markdown": relay_form,
-                "output": relay_form,
-            }
+    # Step 2: 角色确定后，结合识别到的问题意图确定最终分支
+    role_label = "网点主任" if role_kind == "director" else "客户经理"
+    effective_intent = resolve_effective_intent(role_kind, resolved_intent)
+    runtime_ctx_summary["resolvedIntent"] = resolved_intent
+    runtime_ctx_summary["effectiveIntent"] = effective_intent
 
-        # 【2】精选线索 + 存款接力棒个人完成情况汇总
-        r_mgr_relay = fetch_spec_api(
-            API_MGR_DEPOSIT_RELAY,
-            apis_dir,
-            context_params=context_params,
-            force_mock=force_mock,
-            allow_fallback=allow_fallback,
-            ssl_verify_override=ssl_verify_override,
-            timeout=timeout,
-        )
-        r_mgr_featured = fetch_spec_api(
-            API_MGR_FEATURED_TASKS,
-            apis_dir,
-            context_params=context_params,
-            force_mock=force_mock,
-            allow_fallback=allow_fallback,
-            ssl_verify_override=ssl_verify_override,
-            timeout=timeout,
-        )
-        if (
-            _classify_featured_probe_role(r_mgr_featured) == "invalid_input"
-            or _classify_featured_probe_role(r_mgr_relay) == "invalid_input"
-        ):
-            prompt_msg = "上送用户信息有误，请重试"
-            return {
-                "ok": False,
-                "handled_prompt": True,
-                "error_type": "INVALID_INPUT_INFO",
-                "role": "客户经理",
-                "intent": "manager_summary",
-                "runtime_context": runtime_ctx_summary,
-                "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
-                "manager_apis": {
-                    API_MGR_DEPOSIT_RELAY: r_mgr_relay,
-                    API_MGR_FEATURED_TASKS: r_mgr_featured,
-                },
-                "markdown": prompt_msg,
-                "output": prompt_msg,
-            }
-        md = generate_manager_markdown_report(
-            relay_res=r_mgr_relay,
-            featured_res=r_mgr_featured,
-            org_name=display_org,
-            staff_id=sso_id,
-            query_date=query_date,
-        )
+    if effective_intent == "permission_denied":
+        prompt_msg = MSG_PERMISSION_DENIED
         return {
-            "ok": True,
-            "role": "客户经理",
-            "intent": "manager_summary",
+            "ok": False,
+            "handled_prompt": True,
+            "error_type": "PERMISSION_DENIED",
+            "role": role_label,
+            "intent": resolved_intent,
             "runtime_context": runtime_ctx_summary,
             "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
-            "manager_apis": {
-                API_MGR_DEPOSIT_RELAY: r_mgr_relay,
-                API_MGR_FEATURED_TASKS: r_mgr_featured,
-            },
-            "markdown": md,
-            "output": md,
+            "markdown": prompt_msg,
+            "output": prompt_msg,
         }
 
-    # 分支 B：网点主任（resCode=0）
+    # 分支 1：定期到期未联系客户详情（网点主任 / 客户经理共用）-> <result><depositRelayForm>[...]</depositRelayForm></result>
+    if effective_intent == "deposit_relay_uncontacted":
+        return _run_personal_uncontacted_flow(
+            apis_dir=apis_dir,
+            context_params=context_params,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=r_probe_featured,
+            role_label=role_label,
+            ssl_verify_override=ssl_verify_override,
+            timeout=timeout,
+        )
+
+    # 分支 2：单独查个人精选客户 (ZHDCRMXX9804572076) 或机构所有客户经理精选客户 (复用 ZHDCRMXX7182168734)
+    if effective_intent in ("personal_featured", "org_featured"):
+        return _run_featured_only_flow(
+            apis_dir=apis_dir,
+            context_params=context_params,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=r_probe_featured,
+            role_label=role_label,
+            is_org=(effective_intent == "org_featured"),
+            ssl_verify_override=ssl_verify_override,
+            timeout=timeout,
+        )
+
+    # 分支 3：单独查个人存款接力棒 (ZHDCRMXX9538096809) 或机构所有客户经理存款接力棒 (ZHDCRMXX2659922844)
+    if effective_intent in ("personal_deposit_relay", "org_deposit_relay"):
+        return _run_deposit_relay_only_flow(
+            apis_dir=apis_dir,
+            context_params=context_params,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=r_probe_featured,
+            role_label=role_label,
+            is_org=(effective_intent == "org_deposit_relay"),
+            ssl_verify_override=ssl_verify_override,
+            timeout=timeout,
+        )
+
+    # 分支 4：兼容同时问“精选客户与存款接力棒”（个人级 / 机构级）
+    if effective_intent in ("personal_summary", "org_summary"):
+        return _run_combined_summary_flow(
+            apis_dir=apis_dir,
+            context_params=context_params,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=r_probe_featured,
+            role_label=role_label,
+            is_org=(effective_intent == "org_summary"),
+            ssl_verify_override=ssl_verify_override,
+            timeout=timeout,
+        )
+
+    # 分支 5：网点每日必办十件事（仅网点主任在询问十件事或默认宽泛提问时进入）
     # B.1 每次均先调用数据库查询接口；查到已有记录直接返回（前端补录直连落库，不经本 Skill 再次写库）
     r_db_query = fetch_spec_api(
         API_DB_TASK_QUERY,
         apis_dir,
         context_params=context_params,
-        force_mock=force_mock,
-        allow_fallback=allow_fallback,
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
     )
@@ -1271,6 +1500,7 @@ def run_role_aware_workflow(
         return {
             "ok": True,
             "role": "网点主任",
+            "intent": "ten_tasks",
             "from_db": True,
             "runtime_context": runtime_ctx_summary,
             "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
@@ -1292,8 +1522,6 @@ def run_role_aware_workflow(
             API_ORG_FEATURED_MANAGERS,
             apis_dir,
             context_params=context_params,
-            force_mock=force_mock,
-            allow_fallback=allow_fallback,
             ssl_verify_override=ssl_verify_override,
             timeout=timeout,
         )
@@ -1316,8 +1544,6 @@ def run_role_aware_workflow(
                 API_ORG_DEPOSIT_RELAY,
                 apis_dir,
                 context_params=context_params,
-                force_mock=force_mock,
-                allow_fallback=allow_fallback,
                 ssl_verify_override=ssl_verify_override,
                 timeout=timeout,
             )
@@ -1327,11 +1553,8 @@ def run_role_aware_workflow(
             extra_api,
             apis_dir,
             context_params=context_params,
-            force_mock=force_mock,
-            allow_fallback=allow_fallback,
             ssl_verify_override=ssl_verify_override,
             timeout=timeout,
-            mock_override_response=director_mock_overrides.get(extra_api) if force_mock else None,
         )
 
     results: List[Dict[str, Any]] = [evaluate_task(tid, api_map) for tid in range(1, 11)]
@@ -1350,8 +1573,6 @@ def run_role_aware_workflow(
         API_DB_TASK_SAVE,
         apis_dir,
         context_params=save_ctx,
-        force_mock=force_mock,
-        allow_fallback=allow_fallback,
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
     )
@@ -1364,6 +1585,7 @@ def run_role_aware_workflow(
     return {
         "ok": True,
         "role": "网点主任",
+        "intent": "ten_tasks",
         "from_db": False,
         "runtime_context": runtime_ctx_summary,
         "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
@@ -1387,33 +1609,36 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--api-id", default="", help="配合 --response-file/--response-json 指定单个接口 api_id")
     parser.add_argument("--response-file", default="", help="直接传入 api_caller.py 落盘的 JSON 文件进行纯规则判定")
     parser.add_argument("--response-json", default="", help="直接传入 api_caller.py 返回的 JSON 字符串进行纯规则判定")
-    parser.add_argument("--params", default="", help="上下文参数 JSON 字符串（如 '{\"orgId\":\"0088\",\"staffId\":\"10086\"}'）")
+    parser.add_argument("--params", default="", help="上下文参数 JSON 字符串（如 '{\"usap\":\"...\",\"eimoOrgNo\":\"...\"}'）")
     parser.add_argument("--org", default="", help="机构名称（可选，未传时以机构号展示）")
-    parser.add_argument("--org-id", default="", help="网点机构号（默认读取 ROUTER_CONFIG_VARIABLES.eimoOrgNo 或 0088）")
-    parser.add_argument("--staff-id", default="", help="用户工号 / 客户经理工号（默认读取 ROUTER_CONFIG_VARIABLES.usap 或 10086）")
+    parser.add_argument("--org-id", default="", help="网点机构号（默认读取 ROUTER_CONFIG_VARIABLES.eimoOrgNo）")
+    parser.add_argument("--staff-id", default="", help="用户工号 / 客户经理工号（默认读取 ROUTER_CONFIG_VARIABLES.usap）")
     parser.add_argument("--date", default="", help="查询日期 (YYYY-MM-DD，默认当天)")
-    parser.add_argument("--question", default="", help="用户原始提问文本，用于识别客户经理场景下的两类问题意图")
+    parser.add_argument("--question", default="", help="用户原始提问文本，用于结合用户角色自动识别问题意图（网点主任与客户经理均支持多表述匹配）")
     parser.add_argument(
         "--intent",
-        choices=["auto", "ten_tasks", "deposit_relay_uncontacted", "manager_summary"],
+        choices=[
+            "auto",
+            "ten_tasks",
+            "deposit_relay_uncontacted",
+            "personal_featured",
+            "personal_deposit_relay",
+            "org_featured",
+            "org_deposit_relay",
+            "personal_summary",
+            "org_summary",
+            "manager_summary",
+        ],
         default="auto",
-        help="显式指定业务问题意图（默认 auto：结合 --question 与用户角色自动分流）",
+        help="显式指定业务问题意图（支持全部个人级与机构级预设问题，默认 auto 结合 --question 与角色自动匹配）",
     )
     parser.add_argument("--record-id", default="", help="主表记录ID（未传时自动生成 REC_{YYYYMMDD}_{orgId}_{staffId}）")
     parser.add_argument(
         "--format",
         choices=["auto", "deposit_form", "markdown"],
         default="auto",
-        help="输出格式（默认 auto：网点主任输出 <result><depositForm>[...]</depositForm></result>，客户经理输出两项汇总）",
+        help="输出格式（默认 auto：严格按【角色×问题意图】对应固定模板输出）",
     )
-    parser.add_argument("--mock", action="store_true", help="离线 Mock 模式（使用规范样例报文，不发起真实请求）")
-    parser.add_argument(
-        "--mock-role",
-        choices=["auto", "director", "manager", "error"],
-        default="auto",
-        help="仅在 --mock 下生效：auto(默认，网点主任) / director / manager(客户经理汇总预演) / error(模拟 resCode=3200 异常)",
-    )
-    parser.add_argument("--allow-fallback", action="store_true", help="允许失败时降级使用样例报文（默认关闭）")
     parser.add_argument("--insecure", action="store_true", help="跳过 HTTPS SSL 证书校验")
     parser.add_argument("--ca-bundle", default="", help="自定义 CA 根证书路径")
     parser.add_argument("--timeout", type=float, default=15.0, help="HTTP 读取超时秒数 (默认: 15.0)")
@@ -1500,8 +1725,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         or router_eimo_org_no
     )
     effective_usap = cli_params.get("idUsap") or cli_params.get("usap") or args.staff_id or router_usap
-    effective_org_id = str(args.org_id or cli_params.get("orgId") or effective_eimo_org_no or ("0088" if args.mock else ""))
-    effective_staff_id = str(args.staff_id or cli_params.get("staffId") or effective_usap or ("10086" if args.mock else ""))
+    effective_org_id = str(args.org_id or cli_params.get("orgId") or effective_eimo_org_no or "")
+    effective_staff_id = str(args.staff_id or cli_params.get("staffId") or effective_usap or "")
     effective_date = str(args.date or cli_params.get("queryDate") or date.today().isoformat())
     effective_question_id = cli_params.get("questionId") or router_question_id
 
@@ -1552,8 +1777,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                     aid,
                     apis_dir,
                     context_params=ctx,
-                    force_mock=args.mock,
-                    allow_fallback=args.allow_fallback,
                     ssl_verify_override=ssl_override,
                     timeout=args.timeout,
                 )
@@ -1574,9 +1797,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         workflow_out = run_role_aware_workflow(
             apis_dir=apis_dir,
             context_params=ctx,
-            force_mock=args.mock,
-            mock_role=args.mock_role,
-            allow_fallback=args.allow_fallback,
             ssl_verify_override=ssl_override,
             timeout=args.timeout,
             record_id=args.record_id,

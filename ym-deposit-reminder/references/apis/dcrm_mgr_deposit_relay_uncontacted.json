@@ -1,6 +1,6 @@
 {
   "name": "DCRM-存款接力棒-客户经理级未联系客户详情接口",
-  "summary": "【DCRM模块｜已按《逻辑及接口说明.md》定稿】客户经理触发“我今天有哪些定期到期客户需要联系”时调用（ZHDCRMXX1970371710），返回 <result><depositRelayForm>[{\"crbalLvl\":...,\"custName\":...}]</depositRelayForm></result>",
+  "summary": "【DCRM模块】网点主任或客户经理触发“我今天有哪些定期到期客户需要联系”时调用（ZHDCRMXX1970371710），返回 <result><depositRelayForm>[{\"crbalLvl\":...,\"custName\":...}]</depositRelayForm></result>",
   "service": "elyms",
   "method": "POST",
   "url": "/api/skill/v1/ZHDCRMXX1970371710",
@@ -8,44 +8,11 @@
   "body_type": "json",
   "body": {
     "data": {
-      "idUsap": "110018967",
-      "codEimoOrg": "11H806",
+      "idUsap": "",
+      "codEimoOrg": "",
       "current": "1",
       "size": "200"
     }
-  },
-  "response": {
-    "appId": null,
-    "trCode": null,
-    "trVersion": null,
-    "resCode": "0",
-    "resMessage": null,
-    "errorDescription": null,
-    "responseId": null,
-    "uniqueId": null,
-    "flowNum": 0,
-    "specVersion": "1.0.0",
-    "appIpAddress": null,
-    "appMacAddress": null,
-    "timestamp": null,
-    "nonceString": null,
-    "signType": "HMAC_SM3",
-    "signStamp": null,
-    "encryptType": "RAW",
-    "extension": {},
-    "data": {
-      "records": [
-        {
-          "crbballLv": "02",
-          "custName": "客***"
-        }
-      ],
-      "total": 6,
-      "size": 200,
-      "current": 1,
-      "pages": 1
-    },
-    "encryptData": null
   },
   "desc": {
     "data.idUsap": "必填，非空，用户的 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取）",
@@ -54,7 +21,7 @@
     "data.size": "必填，每页条数，固定写为 '200'",
     "response.resCode": "业务返回码，'0'=查询成功",
     "response.resMessage": "返回提示信息",
-    "response.data.records": "客户记录列表，每项含资产级别（兼容 crbalLvl / crbballLv / crbalLvI）与 custName（客户名称）",
+    "response.data.records": "客户记录列表，每项含 crbalLvl（资产级别）与 custName（客户名称）",
     "response.data.total": "总条数",
     "response.data.size": "每页条数",
     "response.data.current": "当前页码",

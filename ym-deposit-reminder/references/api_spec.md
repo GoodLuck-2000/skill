@@ -2,9 +2,9 @@
 
 > 本文档分为两部分：
 > 1. **通用单接口 JSON 规范 (`references/apis/<api_id>.json`) 与调用约定**（可随 `scripts/api_caller.py` 与 `requirements.txt` 一起迁移到任意新 Skill）；
-> 2. **当前业务 Skill（`ym-deposit-reminder`）的 10 个模块接口清单与角色分流映射**。
+> 2. **当前业务 Skill（`ym-deposit-reminder`）的 13 个模块接口清单与角色分流映射**。
 >
-> ⚠️ **字段暂定说明**：当前 10 个接口的请求/响应字段名均为暂定命名，待后端接口开发定稿后，请按各 JSON 文件内 `desc` 注释及 `task_evaluator.py` 中的 `# TODO(接口定稿)` 标记直接替换填充。
+> ⚠️ **字段暂定说明**：其中 10 个接口已按契约文档定稿，另有 3 个接口（2 个数据库接口 + 1 个 MTP 接口）请求/响应字段名仍为暂定命名，待后端接口开发定稿后，请按各 JSON 文件内 `desc` 注释及 `task_evaluator.py` 中的 `# TODO(接口定稿)` 标记直接替换填充。
 
 ---
 
@@ -91,12 +91,12 @@ PY="<skill-root>/scripts/.venv/bin/python"; [ -x "$PY" ] || PY="python3"
 | :--- | :--- | :--- | :--- | :--- |
 | **DB** | [`db_org_daily_task_query`](apis/db_org_daily_task_query.json) | 网点每日必办十件事-数据库查询接口 | 网点主任第一步 · 查询今日十件事落库记录 *(暂定)* | `data.exists` / `data.taskStatuses` *(暂定)* |
 | **DB** | [`db_org_daily_task_save`](apis/db_org_daily_task_save.json) | 网点每日必办十件事-数据库存储落库接口 | 网点主任采集判定后 · 落库存储今日十件事 *(暂定)* | `data.saved` / `data.recordId` *(暂定)* |
-| **DCRM** | [`dcrm_org_featured_task_count`](apis/dcrm_org_featured_task_count.json) | DCRM-精选客户-机构级接口-已联系客户任务数 | **初始角色探测唯一入口** & 事项2条件1 *(ZHDCRMXX7182168734，已定稿)* | `resCode="0"` 网点主任（看 `data.contactCount > 0`）；`resCode=3200` + `"当前用户非营销人角色"` 客户经理；其他 `resCode=3200` 输出 `上送用户信息有误，请重试` |
+| **DCRM** | [`dcrm_org_featured_task_count`](apis/dcrm_org_featured_task_count.json) | DCRM-精选客户-机构级接口-已联系客户任务数 | **初始角色探测唯一入口**、机构整体精选客户查询 (`org_featured`) & 事项2条件1 *(ZHDCRMXX7182168734，已定稿)* | `resCode="0"` 网点主任（看 `data.allCount`/`data.contactCount`）；`resCode=3200` + `"当前用户非营销人角色"` 客户经理；其他 `resCode=3200` 输出 `员工或机构信息有误，请稍后重试。` |
 | **DCRM** | [`dcrm_org_featured_manager_stats`](apis/dcrm_org_featured_manager_stats.json) | DCRM-精选客户-机构级接口-客户经理每人已联系 | 网点主任 · 事项2条件2（`ZHDCRMXX2127667362`，`contactCount<=0` 时调用，已定稿） | `data[].contactCount` (`ssoId`/`userName`/`contactCount`/`allCount`，任一人 `> 0`) |
-| **DCRM** | [`dcrm_org_deposit_relay`](apis/dcrm_org_deposit_relay.json) | DCRM-存款接力棒-机构级接口 | 网点主任 · 事项2条件3（`ZHDCRMXX2659922844`，已定稿） | `data.num` (`> 0`) |
-| **DCRM** | [`dcrm_mgr_deposit_relay`](apis/dcrm_mgr_deposit_relay.json) | DCRM-存款接力棒-客户经理级接口 | 客户经理 · 精选/接力棒汇总（`ZHDCRMXX9538096809`，已定稿） | `data.num` / `data.totalCrbal` |
-| **DCRM** | [`dcrm_mgr_deposit_relay_uncontacted`](apis/dcrm_mgr_deposit_relay_uncontacted.json) | DCRM-存款接力棒-客户经理级未联系客户详情接口 | 客户经理 · 定期到期未联系客户列表（`ZHDCRMXX1970371710`，已定稿） | `data.records[]` (`crbalLvl`/`crbballLv` + `custName`) |
-| **DCRM** | [`dcrm_mgr_featured_task_count`](apis/dcrm_mgr_featured_task_count.json) | DCRM-精选客户-客户经理级接口-已联系客户任务数 | 客户经理 · 精选/接力棒汇总（`ZHDCRMXX9804572076`，已定稿） | `data.contactCount` / `data.allCount` |
+| **DCRM** | [`dcrm_org_deposit_relay`](apis/dcrm_org_deposit_relay.json) | DCRM-存款接力棒-机构级接口 | 网点主任 · 机构整体存款接力棒查询 (`org_deposit_relay`) & 事项2条件3（`ZHDCRMXX2659922844`，已定稿） | `data.num` / `data.totalCrbal`（事项2要求 `> 0`） |
+| **DCRM** | [`dcrm_mgr_deposit_relay`](apis/dcrm_mgr_deposit_relay.json) | DCRM-存款接力棒-个人级接口 | 网点主任/客户经理通用 · 个人存款接力棒完成情况 (`personal_deposit_relay` / `ZHDCRMXX9538096809`，已定稿） | `data.num` / `data.totalCrbal` |
+| **DCRM** | [`dcrm_mgr_deposit_relay_uncontacted`](apis/dcrm_mgr_deposit_relay_uncontacted.json) | DCRM-存款接力棒-未联系客户详情接口 | 网点主任/客户经理通用 · 定期到期未联系客户列表 (`deposit_relay_uncontacted` / `ZHDCRMXX1970371710`，已定稿） | `data.records[]` (`crbalLvl` + `custName`) |
+| **DCRM** | [`dcrm_mgr_featured_task_count`](apis/dcrm_mgr_featured_task_count.json) | DCRM-精选客户-个人级接口-已联系客户任务数 | 网点主任/客户经理通用 · 个人精选客户完成情况 (`personal_featured` / `ZHDCRMXX9804572076`，已定稿） | `data.contactCount` / `data.allCount` |
 | **DCRM** | [`dcrm_org_deposit_relay_plan`](apis/dcrm_org_deposit_relay_plan.json) | DCRM-存款接力棒指定时间窗口内方案情况接口 | 网点主任专属 · 事项5条件2（`ZHDCRMXX6504583052`，已定稿） | `data.count` (`> 0`) |
 | **DCRM-YM** | [`dcrm_ym_org_ai_coach_usage`](apis/dcrm_ym_org_ai_coach_usage.json) | DCRM-YM-智能体陪练使用次数查询接口 | 网点主任专属 · 事项4（`countTrainByOrg`，已定稿） | `data.cntTrain` (`> 0`) |
 | **MTP** | [`mtp_org_outreach_checkin`](apis/mtp_org_outreach_checkin.json) | MTP-外拓打卡记录查询接口 | 网点主任专属 · 事项8 *(暂定)* | `data.outreachCheckinCount` (`> 0`) |

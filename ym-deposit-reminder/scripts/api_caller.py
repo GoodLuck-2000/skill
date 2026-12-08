@@ -31,6 +31,13 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlsplit
 
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _bootstrap import ensure_venv
+
+ensure_venv()
+
 try:
     import requests
     import urllib3

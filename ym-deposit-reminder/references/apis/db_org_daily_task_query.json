@@ -1,30 +1,17 @@
 {
   "name": "网点每日必办十件事-数据库查询接口",
-  "summary": "【数据库模块｜字段暂定，待接口定稿后按desc替换】网点主任角色下第一步调用，查询指定机构当日是否已有每日必办十件事完成记录；命中则直接填充返回 <result><depositForm>[...]</depositForm></result>",
+  "summary": "【数据库模块】网点主任查询十件事时第一步调用，查询指定机构当日是否已有每日必办十件事完成记录；命中则直接填充返回 <result><depositForm>[...]</depositForm></result>",
   "service": "db",
   "method": "POST",
   "url": "/daily-task/org/record/query",
   "params": {},
   "body_type": "json",
   "body": {
-    "orgId": "0088",
-    "eimoOrgNo": "0088",
-    "usap": "10086",
+    "orgId": "",
+    "eimoOrgNo": "",
+    "usap": "",
     "questionId": "",
-    "queryDate": "2026-12-07"
-  },
-  "response": {
-    "resCode": "0",
-    "busCode": "0",
-    "resMessage": "查询成功",
-    "data": {
-      "exists": false,
-      "recordId": "",
-      "orgId": "0088",
-      "queryDate": "2026-12-07",
-      "taskStatuses": [],
-      "details": []
-    }
+    "queryDate": ""
   },
   "desc": {
     "orgId": "[暂定入参] 必填，网点机构号（默认取 eimoOrgNo）",

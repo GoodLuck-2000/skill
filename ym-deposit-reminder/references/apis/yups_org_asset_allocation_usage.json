@@ -1,6 +1,6 @@
 {
   "name": "YM-资产配置使用次数查询接口（机构级）",
-  "summary": "【YM模块｜已按《逻辑及接口说明.md》定稿】查询最近一周资产配置使用次数（queryAssetAllocationWeek），与存款接力棒方案情况任一 > 0 即判定事项5完成",
+  "summary": "【YM模块】查询最近一周资产配置使用次数（queryAssetAllocationWeek），与存款接力棒方案情况任一 > 0 即判定事项5完成",
   "service": "elyms",
   "method": "POST",
   "url": "/api/skill/queryAssetAllocationWeek",
@@ -8,32 +8,8 @@
   "body_type": "json",
   "body": {
     "data": {
-      "idUsap": "993158513"
+      "idUsap": ""
     }
-  },
-  "response": {
-    "appId": null,
-    "trCode": null,
-    "trVersion": null,
-    "resCode": 0,
-    "resMessage": null,
-    "errorDescription": null,
-    "responseId": null,
-    "uniqueId": null,
-    "flowNum": 0,
-    "specVersion": "1.0.0",
-    "appIpAddress": null,
-    "appMacAddress": null,
-    "timestamp": null,
-    "nonceString": null,
-    "signType": "HMAC_SM3",
-    "signStamp": null,
-    "encryptType": "RAW",
-    "extension": {},
-    "data": {
-      "cnt": 4
-    },
-    "encryptData": null
   },
   "desc": {
     "data.idUsap": "必填，非空，用户的 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取）",

@@ -1,29 +1,20 @@
 {
   "name": "网点每日必办十件事-数据库存储落库接口",
-  "summary": "【数据库模块｜字段暂定，待接口定稿后按desc替换】网点主任角色下未命中今日记录并完成各业务接口采集判定后调用，将十件事完成情况存储落库",
+  "summary": "【数据库模块】网点主任首次查库为空并完成各业务接口采集判定后调用，将十件事完成情况存储落库",
   "service": "db",
   "method": "POST",
   "url": "/daily-task/org/record/save",
   "params": {},
   "body_type": "json",
   "body": {
-    "orgId": "0088",
-    "eimoOrgNo": "0088",
-    "usap": "10086",
+    "orgId": "",
+    "eimoOrgNo": "",
+    "usap": "",
     "questionId": "",
-    "queryDate": "2026-12-07",
-    "taskStatuses": [1, 1, 1, 0, 1, 1, 1, 0, 1, 1],
-    "depositForm": "<result><depositForm>[1,1,1,0,1,1,1,0,1,1]</depositForm></result>",
+    "queryDate": "",
+    "taskStatuses": [],
+    "depositForm": "",
     "details": []
-  },
-  "response": {
-    "resCode": "0",
-    "busCode": "0",
-    "resMessage": "保存成功",
-    "data": {
-      "saved": true,
-      "recordId": "REC_20261207_0088"
-    }
   },
   "desc": {
     "orgId": "[暂定入参] 必填，网点机构号（默认取 eimoOrgNo）",

@@ -1,0 +1,50 @@
+{
+  "name": "DCRM-精选客户-客户经理级接口-已联系客户任务数",
+  "summary": "【DCRM模块｜已按《逻辑及接口说明.md》定稿】客户经理个人精选客户联系情况查询（ZHDCRMXX9804572076），用于客户经理提问精选客户/存款接力棒完成情况时展示",
+  "service": "elyms",
+  "method": "POST",
+  "url": "/api/skill/v1/ZHDCRMXX9804572076",
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "data": {
+      "idUsap": "100420638",
+      "codEimoOrg": "112401"
+    }
+  },
+  "response": {
+    "appId": null,
+    "trCode": null,
+    "trVersion": null,
+    "resCode": "0",
+    "resMessage": null,
+    "errorDescription": null,
+    "responseId": null,
+    "uniqueId": null,
+    "flowNum": 0,
+    "specVersion": "1.0.0",
+    "appIpAddress": null,
+    "appMacAddress": null,
+    "timestamp": null,
+    "nonceString": null,
+    "signType": "HMAC_SM3",
+    "signStamp": null,
+    "encryptType": "RAW",
+    "extension": {},
+    "data": {
+      "ssoId": null,
+      "userName": null,
+      "contactCount": "1",
+      "allCount": "1"
+    },
+    "encryptData": null
+  },
+  "desc": {
+    "data.idUsap": "必填，非空，用户的 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取）",
+    "data.codEimoOrg": "必填，非空，用户的 eimo 机构号（从 ROUTER_CONFIG_VARIABLES.commonParam.eimoOrgNo 提取）",
+    "response.resCode": "业务返回码，'0'=查询成功；3200=业务异常",
+    "response.resMessage": "返回提示信息",
+    "response.data.contactCount": "已联系精选客户任务数",
+    "response.data.allCount": "总精选客户任务数"
+  }
+}

@@ -1,0 +1,43 @@
+{
+  "name": "网点每日必办十件事-数据库查询接口",
+  "summary": "【数据库模块｜字段暂定，待接口定稿后按desc替换】网点主任角色下第一步调用，查询指定机构当日是否已有每日必办十件事完成记录；命中则直接填充返回 <result><depositForm>[...]</depositForm></result>",
+  "service": "db",
+  "method": "POST",
+  "url": "/daily-task/org/record/query",
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "eimoOrgNo": "0088",
+    "usap": "10086",
+    "questionId": "",
+    "queryDate": "2026-12-07"
+  },
+  "response": {
+    "resCode": "0",
+    "busCode": "0",
+    "resMessage": "查询成功",
+    "data": {
+      "exists": false,
+      "recordId": "",
+      "orgId": "0088",
+      "queryDate": "2026-12-07",
+      "taskStatuses": [],
+      "details": []
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，网点机构号（默认取 eimoOrgNo）",
+    "eimoOrgNo": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户机构号",
+    "usap": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户号",
+    "questionId": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的问题ID",
+    "queryDate": "[暂定入参] 必填，查询日期（YYYY-MM-DD）",
+    "response.resCode": "[暂定出参] 结果码，0=查询成功",
+    "response.busCode": "[暂定出参] 业务子码，0=业务正常",
+    "response.resMessage": "[暂定出参] 返回提示信息",
+    "response.data.exists": "[暂定出参] 今日是否已有十件事落库记录（true/false）",
+    "response.data.recordId": "[暂定出参] 主表记录ID",
+    "response.data.taskStatuses": "[暂定出参] 长度为10的整型数组（0=未完成，1=已完成），对应第1~10件事",
+    "response.data.details": "[暂定出参] 可选，十件事明细数组（每项含 taskNo/taskId 与 status）"
+  }
+}

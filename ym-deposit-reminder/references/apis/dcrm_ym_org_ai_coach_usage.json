@@ -1,0 +1,44 @@
+{
+  "name": "DCRM-YM-智能体陪练使用次数查询接口",
+  "summary": "【DCRM-YM模块｜已按《逻辑及接口说明.md》定稿】查询网点智能陪练使用次数（countTrainByOrg），> 0 即判定事项4完成",
+  "service": "yms",
+  "method": "POST",
+  "url": "/api/http/ymData/countTrainByOrg",
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "data": {
+      "codEimoOrg": "99H999"
+    }
+  },
+  "response": {
+    "appId": null,
+    "trCode": null,
+    "trVersion": null,
+    "resCode": 0,
+    "resMessage": null,
+    "errorDescription": null,
+    "responseId": null,
+    "uniqueId": null,
+    "flowNum": 0,
+    "specVersion": "1.0.0",
+    "appIpAddress": null,
+    "appMacAddress": null,
+    "timestamp": null,
+    "nonceString": null,
+    "signType": "HMAC_SM3",
+    "signStamp": null,
+    "encryptType": "RAW",
+    "extension": {},
+    "data": {
+      "cntTrain": 0
+    },
+    "encryptData": null
+  },
+  "desc": {
+    "data.codEimoOrg": "必填，非空，用户的 eimo 机构号（从 ROUTER_CONFIG_VARIABLES.commonParam.eimoOrgNo 提取）",
+    "response.resCode": "业务返回码，0=查询成功",
+    "response.resMessage": "返回提示信息",
+    "response.data.cntTrain": "陪练次数（> 0 即判定事项4达标）"
+  }
+}

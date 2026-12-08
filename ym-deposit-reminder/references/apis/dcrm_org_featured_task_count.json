@@ -1,0 +1,50 @@
+{
+  "name": "DCRM-精选客户-机构级接口-已联系客户任务数",
+  "summary": "【DCRM模块｜已按《逻辑及接口说明.md》定稿】初始角色探测与事项2条件1入口：resCode='0' 判为网点主任（data.contactCount>0 则事项2完成，<=0 继调客户经理每人已联系）；resCode=3200 且 resMessage='当前用户非营销人角色' 判为客户经理；resCode=3200 且为'找不到eimo机构号对应dcrm机构号'/'错误的员工号' 终止并输出'上送用户信息有误，请重试'",
+  "service": "elyms",
+  "method": "POST",
+  "url": "/api/skill/v1/ZHDCRMXX7182168734",
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "data": {
+      "idUsap": "100420638",
+      "codEimoOrg": "112401"
+    }
+  },
+  "response": {
+    "appId": null,
+    "trCode": null,
+    "trVersion": null,
+    "resCode": "0",
+    "resMessage": null,
+    "errorDescription": null,
+    "responseId": null,
+    "uniqueId": null,
+    "flowNum": 0,
+    "specVersion": "1.0.0",
+    "appIpAddress": null,
+    "appMacAddress": null,
+    "timestamp": null,
+    "nonceString": null,
+    "signType": "HMAC_SM3",
+    "signStamp": null,
+    "encryptType": "RAW",
+    "extension": {},
+    "data": {
+      "ssoId": null,
+      "userName": null,
+      "contactCount": "28",
+      "allCount": "50"
+    },
+    "encryptData": null
+  },
+  "desc": {
+    "data.idUsap": "必填，非空，用户的 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取，严禁直接使用示例值调用）",
+    "data.codEimoOrg": "必填，非空，用户的 eimo 机构号（从 ROUTER_CONFIG_VARIABLES.commonParam.eimoOrgNo 提取，严禁直接使用示例值调用）",
+    "response.resCode": "业务返回码：'0'=查询成功（网点主任）；3200=业务异常",
+    "response.resMessage": "返回提示信息：'当前用户非营销人角色' 判为客户经理；'找不到eimo机构号对应dcrm机构号' 或 '错误的员工号' 提示 '上送用户信息有误，请重试'",
+    "response.data.contactCount": "已联系精选客户任务数（字符串数字）；> 0 判定事项2完成，<= 0 继调 dcrm_org_featured_manager_stats",
+    "response.data.allCount": "总精选客户任务数"
+  }
+}

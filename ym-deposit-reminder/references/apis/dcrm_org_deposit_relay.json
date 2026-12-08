@@ -1,0 +1,48 @@
+{
+  "name": "DCRM-存款接力棒-机构级接口",
+  "summary": "【DCRM模块｜已按《逻辑及接口说明.md》定稿】机构级存款接力棒今日到期已联系线索数查询（ZHDCRMXX2659922844），对应事项2条件之一",
+  "service": "elyms",
+  "method": "POST",
+  "url": "/api/skill/v1/ZHDCRMXX2659922844",
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "data": {
+      "idUsap": "440019841",
+      "codEimoOrg": "112401"
+    }
+  },
+  "response": {
+    "appId": null,
+    "trCode": null,
+    "trVersion": null,
+    "resCode": "0",
+    "resMessage": null,
+    "errorDescription": null,
+    "responseId": null,
+    "uniqueId": null,
+    "flowNum": 0,
+    "specVersion": "1.0.0",
+    "appIpAddress": null,
+    "appMacAddress": null,
+    "timestamp": null,
+    "nonceString": null,
+    "signType": "HMAC_SM3",
+    "signStamp": null,
+    "encryptType": "RAW",
+    "extension": {},
+    "data": {
+      "num": 0,
+      "totalCrbal": null
+    },
+    "encryptData": null
+  },
+  "desc": {
+    "data.idUsap": "必填，非空，用户的 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取）",
+    "data.codEimoOrg": "必填，非空，用户的 eimo 机构号（从 ROUTER_CONFIG_VARIABLES.commonParam.eimoOrgNo 提取）",
+    "response.resCode": "业务返回码，'0'=查询成功",
+    "response.resMessage": "返回提示信息",
+    "response.data.num": "今日到期已联系线索数（> 0 满足事项2条件之一）",
+    "response.data.totalCrbal": "到期金额汇总（可能为 null）"
+  }
+}

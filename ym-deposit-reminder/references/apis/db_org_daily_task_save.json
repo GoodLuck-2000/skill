@@ -1,0 +1,43 @@
+{
+  "name": "网点每日必办十件事-数据库存储落库接口",
+  "summary": "【数据库模块｜字段暂定，待接口定稿后按desc替换】网点主任角色下未命中今日记录并完成各业务接口采集判定后调用，将十件事完成情况存储落库",
+  "service": "db",
+  "method": "POST",
+  "url": "/daily-task/org/record/save",
+  "params": {},
+  "body_type": "json",
+  "body": {
+    "orgId": "0088",
+    "eimoOrgNo": "0088",
+    "usap": "10086",
+    "questionId": "",
+    "queryDate": "2026-12-07",
+    "taskStatuses": [1, 1, 1, 0, 1, 1, 1, 0, 1, 1],
+    "depositForm": "<result><depositForm>[1,1,1,0,1,1,1,0,1,1]</depositForm></result>",
+    "details": []
+  },
+  "response": {
+    "resCode": "0",
+    "busCode": "0",
+    "resMessage": "保存成功",
+    "data": {
+      "saved": true,
+      "recordId": "REC_20261207_0088"
+    }
+  },
+  "desc": {
+    "orgId": "[暂定入参] 必填，网点机构号（默认取 eimoOrgNo）",
+    "eimoOrgNo": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户机构号",
+    "usap": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户号",
+    "questionId": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的问题ID",
+    "queryDate": "[暂定入参] 必填，日期（YYYY-MM-DD）",
+    "taskStatuses": "[暂定入参] 必填，长度为10的整型数组（0=未完成，1=已完成）",
+    "depositForm": "[暂定入参] 选填，格式化结果标签串",
+    "details": "[暂定入参] 选填，十件事结构化明细数组",
+    "response.resCode": "[暂定出参] 结果码，0=保存成功",
+    "response.busCode": "[暂定出参] 业务子码，0=业务正常",
+    "response.resMessage": "[暂定出参] 返回提示信息",
+    "response.data.saved": "[暂定出参] 是否落库成功",
+    "response.data.recordId": "[暂定出参] 落库主表记录ID"
+  }
+}

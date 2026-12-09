@@ -1,34 +1,29 @@
 {
-  "name": "网点每日必办十件事-数据库存储落库接口",
-  "summary": "【数据库模块】网点主任首次查库为空并完成各业务接口采集判定后调用，将十件事完成情况存储落库",
-  "service": "db",
+  "name": "YUPS-十件事完成情况新增接口",
+  "summary": "【YUPS模块】网点主任首次查库为空并完成各业务接口采集判定后调用（/api/skill/deposit/remind/add），写入十件事状态 codExecSts 与明细 detailList，resCode=0 即插入成功",
+  "service": "elyms",
   "method": "POST",
-  "url": "/daily-task/org/record/save",
+  "url": "/api/skill/deposit/remind/add",
   "params": {},
   "body_type": "json",
   "body": {
-    "orgId": "",
-    "eimoOrgNo": "",
-    "usap": "",
-    "questionId": "",
-    "queryDate": "",
-    "taskStatuses": [],
-    "depositForm": "",
-    "details": []
+    "data": {
+      "codEimoOrg": "",
+      "codExecSts": "",
+      "idUsap": "",
+      "detailList": []
+    }
   },
   "desc": {
-    "orgId": "[暂定入参] 必填，网点机构号（默认取 eimoOrgNo）",
-    "eimoOrgNo": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户机构号",
-    "usap": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户号",
-    "questionId": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的问题ID",
-    "queryDate": "[暂定入参] 必填，日期（YYYY-MM-DD）",
-    "taskStatuses": "[暂定入参] 必填，长度为10的整型数组（0=未完成，1=已完成）",
-    "depositForm": "[暂定入参] 选填，格式化结果标签串",
-    "details": "[暂定入参] 选填，十件事结构化明细数组",
-    "response.resCode": "[暂定出参] 结果码，0=保存成功",
-    "response.busCode": "[暂定出参] 业务子码，0=业务正常",
-    "response.resMessage": "[暂定出参] 返回提示信息",
-    "response.data.saved": "[暂定出参] 是否落库成功",
-    "response.data.recordId": "[暂定出参] 落库主表记录ID"
+    "data": "必填，业务对象",
+    "data.codEimoOrg": "必填，机构号（从 ROUTER_CONFIG_VARIABLES.commonParam.eimoOrgNo 提取）",
+    "data.codExecSts": "必填，十件事完成状态串，格式为 [x1,x2,...,x10]（0-未完成，1-已完成）",
+    "data.idUsap": "必填，用户 usap 号（从 ROUTER_CONFIG_VARIABLES.commonParam.usap 提取）",
+    "data.detailList": "必填，第01~10件事任务明细列表",
+    "data.detailList[].idTask": "第n件事编号，两位字符串 '01'~'10'",
+    "data.detailList[].indComplete": "是否完成字符串，'0'-未完成，'1'-完成",
+    "data.detailList[].codCompleteSts": "数据来源字符串，'01'-默认完成，'02'-接口判定（所有需接口判定项无论完成与否均传 '02'）",
+    "data.detailList[].txtTask": "具体完成情况描述；涉及多个接口时以中文分号 '；' 隔开已调通接口总结，未调通或未调用的接口不写入其中",
+    "response.resCode": "业务返回码，0=插入成功"
   }
 }

@@ -1,30 +1,27 @@
 {
-  "name": "网点每日必办十件事-数据库查询接口",
-  "summary": "【数据库模块】网点主任查询十件事时第一步调用，查询指定机构当日是否已有每日必办十件事完成记录；命中则直接填充返回 <result><depositForm>[...]</depositForm></result>",
-  "service": "db",
+  "name": "YUPS-十件事完成情况查询接口",
+  "summary": "【YUPS模块】网点主任查询十件事时第一步调用（/api/skill/deposit/remind/query），按 codEimoOrg 与 dataDate（YYYYMMDD）查询今日十件事完成状态 codExecSts，命中则直接填充返回 <result><depositForm>[...]</depositForm></result>",
+  "service": "elyms",
   "method": "POST",
-  "url": "/daily-task/org/record/query",
+  "url": "/api/skill/deposit/remind/query",
   "params": {},
   "body_type": "json",
   "body": {
-    "orgId": "",
-    "eimoOrgNo": "",
-    "usap": "",
-    "questionId": "",
-    "queryDate": ""
+    "queryData": {
+      "codEimoOrg": "",
+      "dataDate": ""
+    },
+    "current": 1,
+    "size": 10
   },
   "desc": {
-    "orgId": "[暂定入参] 必填，网点机构号（默认取 eimoOrgNo）",
-    "eimoOrgNo": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户机构号",
-    "usap": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的用户号",
-    "questionId": "[暂定入参] 选填，来自 ROUTER_CONFIG_VARIABLES.commonParam 的问题ID",
-    "queryDate": "[暂定入参] 必填，查询日期（YYYY-MM-DD）",
-    "response.resCode": "[暂定出参] 结果码，0=查询成功",
-    "response.busCode": "[暂定出参] 业务子码，0=业务正常",
-    "response.resMessage": "[暂定出参] 返回提示信息",
-    "response.data.exists": "[暂定出参] 今日是否已有十件事落库记录（true/false）",
-    "response.data.recordId": "[暂定出参] 主表记录ID",
-    "response.data.taskStatuses": "[暂定出参] 长度为10的整型数组（0=未完成，1=已完成），对应第1~10件事",
-    "response.data.details": "[暂定出参] 可选，十件事明细数组（每项含 taskNo/taskId 与 status）"
+    "queryData": "必填，查询条件对象",
+    "queryData.codEimoOrg": "必填，机构号（从 ROUTER_CONFIG_VARIABLES.commonParam.eimoOrgNo 提取）",
+    "queryData.dataDate": "必填，上送当天日期，格式 YYYYMMDD（禁止写死样例日期）",
+    "current": "必填，当前页码，写死为 1",
+    "size": "必填，每页条数，写死为 10",
+    "response.resCode": "业务返回码，0=查询成功",
+    "response.data.records": "当日十件事落库记录列表；为空则判定未落库，需采集1~10项并调用新增接口",
+    "response.data.records[].codExecSts": "十件事完成状态串（[x1,x2,...,x10]），必须实时解析接口返回值填充返回 <result><depositForm>[...]</depositForm></result>"
   }
 }

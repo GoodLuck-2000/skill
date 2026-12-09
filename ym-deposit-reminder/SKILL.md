@@ -1,6 +1,6 @@
 ---
 name: ym-deposit-reminder
-version: 0.0.26
+version: 0.0.32
 description: "查询银行“红字网点”每日必办十件事完成情况、个人或机构全体客户经理的精选客户与存款接力棒完成情况，以及定期到期未联系客户名单。当用户询问网点必办十件事或十项任务进展、定期到期需要联系的客户明细、或查询个人及机构下所有客户经理今日精选客户或存款接力棒完成情况时使用。"
 ---
 
@@ -11,7 +11,7 @@ description: "查询银行“红字网点”每日必办十件事完成情况、
 1. **路径说明**：本 Skill 默认目录通常为 `.skills/ym-deposit-reminder`（若宿主实际读取本 `SKILL.md` 位于其他目录，直接替换为该真实父目录；**严禁把未替换的 `<...>` 占位符写进实际命令**）。
 2. **Python 解释器（一步查实、严禁 `pip`）**：容器内部分镜像仅含 `.skills/ym-deposit-reminder/scripts/.venv/bin/python3`（或 `.venv/bin/python`），或直接使用容器预装的 `python3`（内置脚本均已集成 `_bootstrap.ensure_venv()` 自动切换；若 `.venv` 缺少 `requests` 而容器 `python3` 已预装，脚本会自动留在可用的 `python3`）。**禁止翻找 `/opt/python/...` 或执行 `pip`/`pip3`**（无 PyPI 网络）。执行脚本时若 `.venv` 解释器不存在，直接换为 `python3`（保留 `-B`，禁用 `__pycache__`；严禁加 `-I` 屏蔽用户级包目录）。
 3. **运行依赖与 Fail-Fast**：脚本依赖 `requests==2.34.2`（见 `requirements.txt`）。若脚本返回 `DEPENDENCY_ERROR`、`ModuleNotFoundError` 或解释器不可用，立即停止执行并直接向用户报告环境不可用及报错信息；**严禁自写替代脚本**。
-4. **必须实调接口（禁手工拼数字、禁回退样例）**：每次询问都**必须实际执行一次** `.skills/ym-deposit-reminder/scripts/task_evaluator.py` 获取后端实时响应。**严禁**不执行脚本就直接回复，**严禁**手工拆分调用 `api_caller.py` 或读取 `references/apis/*.json` 猜答数字；若脚本退出码非 0 或环境失败，直接停止并报告。
+4. **必须实调接口（禁手工拼数字、禁回退样例）**：每次询问都**必须实际执行一次** `.skills/ym-deposit-reminder/scripts/task_evaluator.py` 获取后端实时响应。**严禁**不执行脚本就直接回复，**严禁**手工拆分调用 `api_caller.py` 或读取 `references/apis/*.json` 照抄任何示例数值/状态串；若脚本退出码非 0 或环境失败，直接停止并报告。
 5. **严格原样输出**：`scripts/task_evaluator.py` 的标准输出（`stdout`）即为最终回复的全部内容。拿到结果后必须**逐字原样输出**，严禁添加开场白、总结性句子、分析建议或 Markdown 代码块围栏（```` ``` ````）。
 
 ## 使用步骤

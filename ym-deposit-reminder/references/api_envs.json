@@ -7,20 +7,16 @@
   "envs": {
     "test": {
       "elyms": "http://ym-dev.test.abc/elyms-test",
-      "yms": "http://ym-dev.dcrm.test.abc/yms-test",
-      "mtp": "",
-      "db": ""
+      "yms": "http://ym-dev.dcrm.test.abc/yms-test"
     },
     "prod": {
-      "elyms": "",
-      "yms": "",
-      "mtp": "",
-      "db": ""
+      "elyms": "http://ym.abc/elyms",
+      "yms": "http://ym.dcrm.abc/yms"
     }
   },
   "desc": {
     "active_env": "默认激活环境（test / prod），可通过环境变量 SKILL_API_ENV 实时覆盖切换",
     "common_headers": "全局公共请求头，所有单接口 JSON 自动继承并在各自 headers 存在时按接口覆盖",
-    "envs.<env>.<service>": "按服务分组配置根地址（含协议、域名与环境上下文路径）；生产上线时填写 prod 分组，或通过环境变量 SKILL_API_BASE_URL_ELYMS / SKILL_API_BASE_URL_YMS / SKILL_API_BASE_URLS 覆盖"
+    "envs.<env>.<service>": "按服务分组配置根地址（含协议、域名与环境上下文路径）；生产切换时设置 active_env=\"prod\" 或环境变量 SKILL_API_ENV=prod，亦可通过 SKILL_API_BASE_URL_ELYMS / SKILL_API_BASE_URL_YMS / SKILL_API_BASE_URLS 覆盖"
   }
 }

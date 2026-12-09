@@ -28,14 +28,12 @@
      - 兼容两项一起问（personal_summary / org_summary）：按以上标准话术并列两行输出。
   3. 运行时公共参数：优先从环境变量 ROUTER_CONFIG_VARIABLES（commonParam 同级）自动提取
      questionId、usap（用户号 -> 映射 idUsap/usap/staffId）与 eimoOrgNo（用户机构号 -> 映射 codEimoOrg/eimoOrgNo/orgId）。
-
-注：当前各接口请求/响应字段名为暂定命名（均标注 `# TODO(接口定稿)`），待后端定稿后按需替换即可。
 """
 
 from __future__ import annotations
 
 import argparse
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import json
 import os
 import re
@@ -73,11 +71,10 @@ API_MGR_DEPOSIT_RELAY_UNCONTACTED = "dcrm_mgr_deposit_relay_uncontacted"  # DCRM
 API_MGR_FEATURED_TASKS = "dcrm_mgr_featured_task_count"              # DCRM-精选客户-个人级接口-已联系客户任务数（网点主任/客户经理通用）
 API_ORG_RELAY_PLAN = "dcrm_org_deposit_relay_plan"                   # DCRM-存款接力棒指定时间窗口内方案情况接口
 API_ORG_AI_COACH = "dcrm_ym_org_ai_coach_usage"                      # DCRM-YM-智能体陪练使用次数查询接口
-API_ORG_OUTREACH = "mtp_org_outreach_checkin"                        # MTP-外拓打卡记录查询接口（暂定）
 API_ORG_ASSET_ALLOC = "yups_org_asset_allocation_usage"              # YM-资产配置使用次数查询接口（机构级）
 API_ORG_SMART_ACCOUNT = "yups_org_smart_account_usage"               # YM-智能客户辅助使用次数查询接口（机构级）
-API_DB_TASK_QUERY = "db_org_daily_task_query"                        # 网点每日必办十件事-数据库查询接口（暂定）
-API_DB_TASK_SAVE = "db_org_daily_task_save"                          # 网点每日必办十件事-数据库存储落库接口（暂定）
+API_DB_TASK_QUERY = "db_org_daily_task_query"                        # YUPS-十件事完成情况查询接口
+API_DB_TASK_SAVE = "db_org_daily_task_save"                          # YUPS-十件事完成情况新增接口
 
 PROBE_APIS = (API_ORG_FEATURED_TASKS,)
 PERSONAL_LEVEL_APIS = (
@@ -91,7 +88,6 @@ DIRECTOR_BASE_APIS = (
     API_ORG_ASSET_ALLOC,
     API_ORG_RELAY_PLAN,
     API_ORG_SMART_ACCOUNT,
-    API_ORG_OUTREACH,
 )
 DIRECTOR_EXTRA_APIS = (
     API_ORG_DEPOSIT_RELAY,
@@ -160,9 +156,9 @@ TASK_METADATA: Dict[int, Dict[str, Any]] = {
         "name": "积极外拓营销，抓住重点客群",
         "desc": "对代发工资客户重点维护，每周至少上门服务1家客户，积极推荐我行优质产品，动员其归拢资金到我行。对网点周边1公里的商户尽力维护营销，定期上门服务。",
         "title": "8. 积极外拓营销，抓住重点客群。<br>对代发工资客户重点维护，每周至少上门服务1家客户，积极推荐我行优质产品，动员其归拢资金到我行。对网点周边1公里的商户尽力维护营销，定期上门服务。",
-        "source": "MTP（外拓打卡记录）",
-        "standard": "外拓打卡记录＞0",
-        "need_evidence": 1,
+        "source": "*无（默认√）*",
+        "standard": "默认判定完成",
+        "need_evidence": 0,
     },
     9: {
         "name": "立足网点特色，开展客户活动",
@@ -190,8 +186,16 @@ API_ID_TO_TASK: Dict[str, int] = {
     API_ORG_ASSET_ALLOC: 5,
     API_ORG_RELAY_PLAN: 5,
     API_ORG_SMART_ACCOUNT: 6,
-    API_ORG_OUTREACH: 8,
 }
+
+DEFAULT_COMPLETE_TASK_IDS = frozenset({1, 3, 7, 8, 9, 10})
+
+_BEIJING_TZ = timezone(timedelta(hours=8))
+
+
+def _beijing_today() -> date:
+    """统一按东八区（UTC+8）获取当日日期，避免 UTC 容器在早间 0~8 点日期偏差。"""
+    return datetime.now(_BEIJING_TZ).date()
 
 
 def _configure_utf8_stdio() -> None:
@@ -204,7 +208,7 @@ def _configure_utf8_stdio() -> None:
 
 
 def inject_context_params(request_body: Any, context_params: Optional[Dict[str, Any]]) -> Any:
-    """将上下文参数递归注入请求载荷中（仅覆盖接口规范中已定义的标量字段，支持嵌套 data 结构）。"""
+    """将上下文参数递归注入请求载荷中（覆盖已定义的标量或列表占位字段，支持嵌套 data/queryData 结构）。"""
     if not context_params or not isinstance(request_body, dict):
         return request_body
 
@@ -212,10 +216,12 @@ def inject_context_params(request_body: Any, context_params: Optional[Dict[str, 
         if isinstance(obj, dict):
             out: Dict[str, Any] = {}
             for k, v in obj.items():
-                if k in context_params and not isinstance(v, (dict, list)):
-                    out[k] = context_params[k]
-                else:
-                    out[k] = _inject(v)
+                if k in context_params:
+                    ctx_val = context_params[k]
+                    if not isinstance(v, (dict, list)) or (isinstance(v, list) and isinstance(ctx_val, list)):
+                        out[k] = ctx_val
+                        continue
+                out[k] = _inject(v)
             return out
         if isinstance(obj, list):
             return [_inject(item) for item in obj]
@@ -493,10 +499,11 @@ def _make_task_result(
     status: int,
     complete_source: int,
     detail_info: str,
+    txt_task: str = "",
     evidence_status: int = 0,
     evidence_files: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
-    """构建与数据库主从表（daily_task_record / daily_task_detail）对齐的单项判定结果。"""
+    """构建与 YUPS 十件事明细表（detailList）及内部结构对齐的单项判定结果。"""
     meta = TASK_METADATA[task_id]
     files = list(evidence_files) if evidence_files else []
     norm_status = 1 if int(status) == 1 else 0
@@ -509,6 +516,7 @@ def _make_task_result(
         "status_text": "🟢 已完成" if norm_status == 1 else "🟡 未完成",
         "complete_source": int(complete_source),
         "detail_info": detail_info,
+        "txt_task": txt_task,
         "need_evidence": int(meta["need_evidence"]),
         "evidence_status": int(evidence_status),
         "evidence_files": files,
@@ -517,12 +525,13 @@ def _make_task_result(
 
 def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
     """
-    判定网点主任视角下的十件事完成情况，返回与数据库主从表对齐的结构化字典。
+    判定网点主任视角下的十件事完成情况，返回与 YUPS 落库明细对齐的结构化字典。
     规则约定：单个接口重试后仍报错的，不向用户暴露技术错误，直接判定该接口结果为未完成；
-    多接口“任一满足即完成”的事项（事项2、5），只要其余任一接口已完成，该事项仍判定为已完成（complete_source=2）。
+    多接口“任一满足即完成”的事项（事项2、5），只要其余任一接口已完成，该事项仍判定为已完成（complete_source=2）；
+    写入 txt_task 时仅汇总已实际调用且调通的接口结果（用中文分号“；”隔开），未调通接口不写入其中。
     """
-    # 事项 1, 3, 7, 9, 10：默认判定完成 (complete_source=1)
-    if task_id in (1, 3, 7, 9, 10):
+    # 事项 1, 3, 7, 8, 9, 10：默认判定完成 (complete_source=1)
+    if task_id in DEFAULT_COMPLETE_TASK_IDS:
         return _make_task_result(
             task_id,
             status=1,
@@ -537,6 +546,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
         r3 = api_map.get(API_ORG_FEATURED_MANAGERS, {"success": False})
 
         parts: List[str] = []
+        txt_parts: List[str] = []
         any_ok = False
 
         if r2.get("success"):
@@ -545,6 +555,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             if c2 > 0:
                 any_ok = True
             parts.append(f"精选客户机构今日已联系 {c2} 户{_degraded_tag(r2)}")
+            txt_parts.append(f"本机构今日已联系精选客户任务数为{c2}")
         else:
             parts.append("精选客户机构已联系任务未完成")
 
@@ -579,6 +590,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
                 if c1 > 0:
                     any_ok = True
                 parts.append(f"存款接力棒今日已联系 {c1} 户{_degraded_tag(r1)}")
+                txt_parts.append(f"本机构今日已联系存款接力棒线索数为{c1}")
             else:
                 parts.append("存款接力棒未完成")
 
@@ -588,6 +600,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             status=1 if any_ok else 0,
             complete_source=2 if any_ok else 0,
             detail_info=summary,
+            txt_task="；".join(txt_parts),
         )
 
     # 事项 4：DCRM-YM 网点智能陪练使用次数 > 0
@@ -602,18 +615,21 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             )
         d4 = _extract_data_dict(res)
         cnt = int(_to_number(d4.get("cntTrain", d4.get("usageCount", 0))))
+        txt = f"本机构今日智能陪练工具使用次数为{cnt}"
         if cnt > 0:
             return _make_task_result(
                 task_id,
                 status=1,
                 complete_source=2,
                 detail_info=f"网点智能陪练今日已使用 {cnt} 次。{_degraded_tag(res)}",
+                txt_task=txt,
             )
         return _make_task_result(
             task_id,
             status=0,
             complete_source=0,
             detail_info=f"网点智能陪练今日使用 0 次（未完成，要求＞0）。{_degraded_tag(res)}",
+            txt_task=txt,
         )
 
     # 事项 5：YUPS 资产配置使用次数 > 0 或 DCRM 特定时间内做方案 > 0，任一满足即完成
@@ -622,6 +638,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
         r_plan = api_map.get(API_ORG_RELAY_PLAN, {"success": False})
 
         parts = []
+        txt_parts = []
         any_ok = False
 
         if r_asset.get("success"):
@@ -630,6 +647,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             if c_asset > 0:
                 any_ok = True
             parts.append(f"YM资产配置近一周使用 {c_asset} 次{_degraded_tag(r_asset)}")
+            txt_parts.append(f"本机构近一周资产配置工具使用次数为{c_asset}")
         else:
             parts.append("YM资产配置未完成")
 
@@ -639,6 +657,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             if c_plan > 0:
                 any_ok = True
             parts.append(f"DCRM存款接力棒近7天做方案 {c_plan} 次{_degraded_tag(r_plan)}")
+            txt_parts.append(f"本机构近一周存款接力棒配置的产品方案数为{c_plan}")
         else:
             parts.append("DCRM存款接力棒近7天做方案未完成")
 
@@ -648,6 +667,7 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             status=1 if any_ok else 0,
             complete_source=2 if any_ok else 0,
             detail_info=summary,
+            txt_task="；".join(txt_parts),
         )
 
     # 事项 6：YUPS 智能管户辅助使用次数 > 0
@@ -662,46 +682,21 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
             )
         d6 = _extract_data_dict(res)
         cnt = int(_to_number(d6.get("cnt", d6.get("usageCount", 0))))
+        txt = f"本机构今日智能管户辅助工具使用次数为{cnt}"
         if cnt > 0:
             return _make_task_result(
                 task_id,
                 status=1,
                 complete_source=2,
                 detail_info=f"智能管户辅助今日已使用 {cnt} 次。{_degraded_tag(res)}",
+                txt_task=txt,
             )
         return _make_task_result(
             task_id,
             status=0,
             complete_source=0,
             detail_info=f"智能管户辅助今日使用 0 次（未完成，要求＞0）。{_degraded_tag(res)}",
-        )
-
-    # 事项 8：MTP 外拓打卡记录 > 0
-    if task_id == 8:
-        res = api_map.get(API_ORG_OUTREACH)
-        if not res or not res.get("success"):
-            return _make_task_result(
-                task_id,
-                status=0,
-                complete_source=0,
-                detail_info="外拓活动未查询到有效打卡记录（未完成）。",
-            )
-        # TODO(接口定稿): 替换为实际外拓打卡次数字段名
-        cnt = int(_to_number(_extract_data_dict(res).get("outreachCheckinCount", 0)))
-        latest = _extract_data_dict(res).get("latestCheckinTime", "")
-        if cnt > 0:
-            extra = f"（最近打卡：{latest}）" if latest else ""
-            return _make_task_result(
-                task_id,
-                status=1,
-                complete_source=2,
-                detail_info=f"今日外拓活动已打卡 {cnt} 次{extra}。{_degraded_tag(res)}",
-            )
-        return _make_task_result(
-            task_id,
-            status=0,
-            complete_source=0,
-            detail_info=f"今日外拓打卡记录为 0 次（未完成，要求＞0）。{_degraded_tag(res)}",
+            txt_task=txt,
         )
 
     return _make_task_result(
@@ -985,8 +980,93 @@ def _classify_featured_probe_role(probe_res: Dict[str, Any]) -> str:
     return "unavailable"
 
 
+def _to_compact_date(raw_date: str) -> str:
+    """将日期字符串标准化为 8 位紧凑格式 YYYYMMDD（如 2026-12-09 -> 20261209）。"""
+    digits = re.sub(r"[^0-9]", "", raw_date or "")
+    if len(digits) >= 8:
+        return digits[:8]
+    return _beijing_today().strftime("%Y%m%d")
+
+
+def _parse_exec_sts_value(raw: Any) -> Optional[List[int]]:
+    """将 codExecSts / depositForm 解析为长度为 10 的 0/1 状态列表。"""
+    if isinstance(raw, list) and len(raw) == 10:
+        return [1 if int(_to_number(v)) == 1 else 0 for v in raw]
+    if isinstance(raw, str):
+        m = re.search(r"\[([01,\s]+)\]", raw)
+        if m:
+            parsed_arr = [int(x.strip()) for x in m.group(1).split(",") if x.strip() in ("0", "1")]
+            if len(parsed_arr) == 10:
+                return parsed_arr
+    return None
+
+
+def _build_results_from_statuses(
+    raw_statuses: List[int],
+    detail_items: Any = None,
+) -> List[Dict[str, Any]]:
+    """基于长度为 10 的状态数组与可选明细列表构建统一 1~10 项判定结果。"""
+    detail_map: Dict[int, Dict[str, Any]] = {}
+    if isinstance(detail_items, list):
+        for entry in detail_items:
+            if isinstance(entry, dict):
+                tid_val = (
+                    entry.get("idTask")
+                    or entry.get("taskNo")
+                    or entry.get("task_no")
+                    or entry.get("taskId")
+                    or entry.get("task_id")
+                )
+                if tid_val is not None:
+                    detail_map[int(_to_number(tid_val))] = entry
+
+    results: List[Dict[str, Any]] = []
+    for tid in range(1, 11):
+        st = raw_statuses[tid - 1]
+        entry = detail_map.get(tid, {})
+        raw_src = entry.get("codCompleteSts") or entry.get("completeSource") or entry.get("complete_source")
+        if raw_src is not None:
+            complete_src = int(_to_number(raw_src))
+        else:
+            complete_src = 1 if (st == 1 and tid in DEFAULT_COMPLETE_TASK_IDS) else (2 if st == 1 else 0)
+        txt_task = str(entry.get("txtTask") or "").strip()
+        detail_info = str(entry.get("detailInfo") or entry.get("detail_info") or txt_task or "已从数据库读取今日十件事记录。")
+        results.append(
+            _make_task_result(
+                tid,
+                status=st,
+                complete_source=complete_src,
+                detail_info=detail_info,
+                txt_task=txt_task,
+            )
+        )
+    return results
+
+
+def _build_add_detail_list(results: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+    """构建 YUPS 十件事新增接口 (/api/skill/deposit/remind/add) 所需的 01~10 明细列表。"""
+    res_map = {int(r.get("task_no") or r.get("task_id")): r for r in results}
+    detail_list: List[Dict[str, str]] = []
+    for tid in range(1, 11):
+        r = res_map.get(tid, {})
+        status = 1 if int(r.get("status", 0)) == 1 else 0
+        # 规则：默认完成项 (01/03/07/08/09/10) 固定 codCompleteSts="01"；
+        # 需接口判定项 (02/04/05/06) 无论完成与否均固定 codCompleteSts="02"，完成状态由 indComplete 表达
+        cod_complete_sts = "01" if tid in DEFAULT_COMPLETE_TASK_IDS else "02"
+        entry: Dict[str, str] = {
+            "idTask": f"{tid:02d}",
+            "indComplete": str(status),
+            "codCompleteSts": cod_complete_sts,
+        }
+        txt_task = str(r.get("txt_task") or "").strip()
+        if txt_task:
+            entry["txtTask"] = txt_task
+        detail_list.append(entry)
+    return detail_list
+
+
 def _parse_db_query_response(db_res: Dict[str, Any]) -> Tuple[bool, Optional[List[Dict[str, Any]]]]:
-    """解析数据库今日十件事查询接口响应；若已有完整 10 项记录则返回 (True, results)。"""
+    """解析 YUPS 十件事查询接口响应（优先匹配 data.records[0].codExecSts）；已有完整 10 项记录则返回 (True, results)。"""
     if not db_res or not db_res.get("success"):
         return False, None
 
@@ -996,66 +1076,37 @@ def _parse_db_query_response(db_res: Dict[str, Any]) -> Tuple[bool, Optional[Lis
     if d.get("exists") is False or d.get("hasRecord") is False:
         return False, None
 
-    raw_statuses: Optional[List[int]] = None
-    raw_list = d.get("taskStatuses") if isinstance(d.get("taskStatuses"), list) else d.get("statuses")
-    if isinstance(raw_list, list) and len(raw_list) == 10:
-        raw_statuses = [1 if int(_to_number(v)) == 1 else 0 for v in raw_list]
+    records = d.get("records")
+    if isinstance(records, list):
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            sts_arr = _parse_exec_sts_value(rec.get("codExecSts"))
+            if sts_arr is not None:
+                return True, _build_results_from_statuses(sts_arr, rec.get("detailList"))
+        return False, None
 
-    if raw_statuses is None and d.get("depositForm") is not None:
-        df_val = d.get("depositForm")
-        if isinstance(df_val, list) and len(df_val) == 10:
-            raw_statuses = [1 if int(_to_number(v)) == 1 else 0 for v in df_val]
-        elif isinstance(df_val, str):
-            m = re.search(r"\[([01,\s]+)\]", df_val)
-            if m:
-                parsed_arr = [int(x.strip()) for x in m.group(1).split(",") if x.strip() in ("0", "1")]
-                if len(parsed_arr) == 10:
-                    raw_statuses = parsed_arr
-
-    detail_items = d.get("details") or d.get("records") or d.get("items")
-    if raw_statuses is not None:
-        detail_map: Dict[int, Dict[str, Any]] = {}
-        if isinstance(detail_items, list):
-            for entry in detail_items:
-                if isinstance(entry, dict):
-                    tid_val = entry.get("taskNo") or entry.get("task_no") or entry.get("taskId") or entry.get("task_id")
-                    if tid_val is not None:
-                        detail_map[int(_to_number(tid_val))] = entry
-        results = [
-            _make_task_result(
-                tid,
-                status=raw_statuses[tid - 1],
-                complete_source=int(_to_number(detail_map.get(tid, {}).get("completeSource", detail_map.get(tid, {}).get("complete_source", 2 if raw_statuses[tid - 1] == 1 else 0)))),
-                detail_info=str(detail_map.get(tid, {}).get("detailInfo") or detail_map.get(tid, {}).get("detail_info") or "已从数据库读取今日十件事记录。"),
-            )
-            for tid in range(1, 11)
-        ]
-        return True, results
+    direct_sts = _parse_exec_sts_value(d.get("codExecSts") or d.get("taskStatuses") or d.get("statuses") or d.get("depositForm"))
+    detail_items = d.get("detailList") or d.get("details") or d.get("items")
+    if direct_sts is not None:
+        return True, _build_results_from_statuses(direct_sts, detail_items)
 
     if isinstance(detail_items, list) and len(detail_items) >= 10:
         by_tid: Dict[int, Dict[str, Any]] = {}
         for entry in detail_items:
             if not isinstance(entry, dict):
                 continue
-            tid_val = entry.get("taskNo") or entry.get("task_no") or entry.get("taskId") or entry.get("task_id")
+            tid_val = entry.get("idTask") or entry.get("taskNo") or entry.get("task_no") or entry.get("taskId") or entry.get("task_id")
             if tid_val is not None:
                 tid_int = int(_to_number(tid_val))
                 if 1 <= tid_int <= 10:
                     by_tid[tid_int] = entry
         if len(by_tid) == 10:
-            results = []
-            for tid in range(1, 11):
-                entry = by_tid[tid]
-                st = 1 if int(_to_number(entry.get("status", 0))) == 1 else 0
-                results.append(
-                    _make_task_result(
-                        tid,
-                        status=st,
-                        complete_source=int(_to_number(entry.get("completeSource", entry.get("complete_source", 2 if st == 1 else 0)))),
-                        detail_info=str(entry.get("detailInfo") or entry.get("detail_info") or "已从数据库读取今日十件事记录。"),
-                    )
-                )
-            return True, results
+            raw_sts = [
+                1 if int(_to_number(by_tid[tid].get("indComplete", by_tid[tid].get("status", 0)))) == 1 else 0
+                for tid in range(1, 11)
+            ]
+            return True, _build_results_from_statuses(raw_sts, detail_items)
 
     return False, None
 
@@ -1400,7 +1451,7 @@ def run_role_aware_workflow(
     org_name = str(context_params.get("orgName") or "").strip()
     org_id = str(context_params.get("orgId") or "").strip()
     sso_id = str(context_params.get("staffId") or "").strip()
-    query_date = str(context_params.get("queryDate") or date.today().isoformat())
+    query_date = str(context_params.get("queryDate") or _beijing_today().isoformat())
     display_org = org_name or org_id
 
     runtime_ctx_summary = {
@@ -1535,11 +1586,15 @@ def run_role_aware_workflow(
         )
 
     # 分支 5：网点每日必办十件事（仅网点主任在询问十件事或默认宽泛提问时进入）
-    # B.1 每次均先调用数据库查询接口；查到已有记录直接返回（前端补录直连落库，不经本 Skill 再次写库）
+    # B.1 每次均先调用 YUPS 十件事查询接口；查到 codExecSts 直接填充返回（前端补录直连落库，不经本 Skill 再次写库）
+    db_query_ctx = {
+        **context_params,
+        "dataDate": _to_compact_date(query_date),
+    }
     r_db_query = fetch_spec_api(
         API_DB_TASK_QUERY,
         apis_dir,
-        context_params=context_params,
+        context_params=db_query_ctx,
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
     )
@@ -1565,44 +1620,11 @@ def run_role_aware_workflow(
             "output": deposit_form,
         }
 
-    # B.2 仅当首次查询数据库为空时 -> 走业务接口采集并判定十件事数据
+    # B.2 仅当首次查询数据库为空时 -> 强制调用全部十件事业务接口（事项2 txtTask 汇总机构精选与存款接力棒2个汇总接口，不写多条客户经理明细；事项5汇总2个接口）
     api_map: Dict[str, Dict[str, Any]] = {
         API_ORG_FEATURED_TASKS: r_probe_featured,
     }
-    feat_data = _extract_data_dict(r_probe_featured)
-    feat_contact_cnt = _to_number(feat_data.get("contactCount", feat_data.get("contactedFeaturedTaskCount", 0)))
-    if feat_contact_cnt <= 0:
-        r_feat_mgrs = fetch_spec_api(
-            API_ORG_FEATURED_MANAGERS,
-            apis_dir,
-            context_params=context_params,
-            ssl_verify_override=ssl_verify_override,
-            timeout=timeout,
-        )
-        api_map[API_ORG_FEATURED_MANAGERS] = r_feat_mgrs
-        payload3 = _extract_data_payload(r_feat_mgrs)
-        if isinstance(payload3, list):
-            mgr_list = payload3
-        elif isinstance(payload3, dict):
-            mgr_list = payload3.get("records")
-            if not isinstance(mgr_list, list):
-                mgr_list = payload3.get("managerStats", [])
-        else:
-            mgr_list = []
-        any_mgr_hit = r_feat_mgrs.get("success") and any(
-            isinstance(m, dict) and _to_number(m.get("contactCount", m.get("contactedCount", 0))) > 0
-            for m in (mgr_list if isinstance(mgr_list, list) else [])
-        )
-        if not any_mgr_hit:
-            api_map[API_ORG_DEPOSIT_RELAY] = fetch_spec_api(
-                API_ORG_DEPOSIT_RELAY,
-                apis_dir,
-                context_params=context_params,
-                ssl_verify_override=ssl_verify_override,
-                timeout=timeout,
-            )
-
-    for extra_api in DIRECTOR_BASE_APIS:
+    for extra_api in DIRECTOR_EXTRA_APIS:
         api_map[extra_api] = fetch_spec_api(
             extra_api,
             apis_dir,
@@ -1616,12 +1638,13 @@ def run_role_aware_workflow(
     statuses = [1 if int(r.get("status", 0)) == 1 else 0 for r in results]
     deposit_form = generate_deposit_form_result(results)
 
-    # B.3 调用数据库存储接口，将采集到的十件事完成数据存储落库
+    # B.3 调用 YUPS 十件事新增接口，将采集到的十件事完成状态与明细存储落库
+    cod_exec_sts = f"[{','.join(str(s) for s in statuses)}]"
+    detail_list = _build_add_detail_list(results)
     save_ctx = {
         **context_params,
-        "taskStatuses": statuses,
-        "depositForm": deposit_form,
-        "details": results,
+        "codExecSts": cod_exec_sts,
+        "detailList": detail_list,
     }
     r_db_save = fetch_spec_api(
         API_DB_TASK_SAVE,
@@ -1734,7 +1757,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 4: API_ORG_AI_COACH,
                 5: API_ORG_ASSET_ALLOC,
                 6: API_ORG_SMART_ACCOUNT,
-                8: API_ORG_OUTREACH,
             }.get(target_task_id)
             if default_api_for_task:
                 single_map[default_api_for_task] = api_res
@@ -1781,7 +1803,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     effective_usap = cli_params.get("idUsap") or cli_params.get("usap") or args.staff_id or router_usap
     effective_org_id = str(args.org_id or cli_params.get("orgId") or effective_eimo_org_no or "")
     effective_staff_id = str(args.staff_id or cli_params.get("staffId") or effective_usap or "")
-    effective_date = str(args.date or cli_params.get("queryDate") or date.today().isoformat())
+    effective_date = str(args.date or cli_params.get("queryDate") or _beijing_today().isoformat())
     effective_question_id = cli_params.get("questionId") or router_question_id
 
     ctx: Dict[str, Any] = {
@@ -1822,7 +1844,6 @@ def main(argv: Optional[List[str]] = None) -> int:
                 4: (API_ORG_AI_COACH,),
                 5: (API_ORG_ASSET_ALLOC, API_ORG_RELAY_PLAN),
                 6: (API_ORG_SMART_ACCOUNT,),
-                8: (API_ORG_OUTREACH,),
             }.get(args.task, ())
 
             api_map: Dict[str, Dict[str, Any]] = {}

@@ -1,6 +1,6 @@
 {
   "name": "DCRM-精选客户-机构级接口-客户经理每人已联系",
-  "summary": "【DCRM模块】当 dcrm_org_featured_task_count 返回 resCode=0 且 contactCount<=0 时调用（ZHDCRMXX2127667362），返回机构下各客户经理已联系客户数列表",
+  "summary": "【DCRM模块】网点主任查询十件事（事项2）时用于完成度判定，返回机构下各客户经理已联系精选客户数列表（ZHDCRMXX2127667362；因返回多条明细，不写入落库 txtTask）",
   "service": "elyms",
   "method": "POST",
   "url": "/api/skill/v1/ZHDCRMXX2127667362",

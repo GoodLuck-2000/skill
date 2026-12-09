@@ -60,6 +60,7 @@ DEFAULT_APIS_DIR = SKILL_ROOT / "references" / "apis"
 
 MSG_INVALID_USER_OR_ORG = "员工或机构信息有误，请稍后重试。"
 MSG_PERMISSION_DENIED = "您当前角色无法查询相关内容，请联系对应角色人员使用。"
+MSG_API_UNAVAILABLE = "暂时无法获取触客数据，请稍后重试"
 
 # ------------------------------------------------------------------------------
 # 接口 api_id 常量定义（英文文件名与 references/apis/<api_id>.json 一一对应）
@@ -816,7 +817,7 @@ def format_featured_report(featured_res: Dict[str, Any], *, is_org: bool = False
             pending_cnt = int(_to_number(d.get("pendingFeaturedTaskCount", 0)))
             all_cnt = done_cnt + pending_cnt
         return f"{prefix}今日总精选客户任务数为{all_cnt}，已联系精选客户任务数为{done_cnt}"
-    return f"{prefix}今日精选客户完成情况暂未查询到有效记录"
+    return f"{prefix}今日精选客户{MSG_API_UNAVAILABLE}"
 
 
 def format_deposit_relay_report(relay_res: Dict[str, Any], *, is_org: bool = False) -> str:
@@ -827,7 +828,7 @@ def format_deposit_relay_report(relay_res: Dict[str, Any], *, is_org: bool = Fal
         num = int(_to_number(d.get("num", d.get("handledCount", d.get("todayContactedCustomerCount", 0)))))
         crbal_str = _format_wan_yuan(d.get("totalCrbal"))
         return f"{prefix}今日到期已联系线索数为{num}，到期金额汇总为{crbal_str}"
-    return f"{prefix}今日存款接力棒完成情况暂未查询到有效记录"
+    return f"{prefix}今日存款接力棒{MSG_API_UNAVAILABLE}"
 
 
 def generate_personal_summary_report(
@@ -1102,6 +1103,64 @@ def _unwrap_response_payload(raw_payload: Any) -> Dict[str, Any]:
     return {"success": True, "status_code": 200, "data": raw_payload, "is_mock": False}
 
 
+def _make_prompt_error_result(
+    *,
+    error_type: str,
+    prompt_msg: str,
+    role_label: str,
+    intent_name: str,
+    runtime_ctx_summary: Dict[str, Any],
+    probe_res: Dict[str, Any],
+    apis: Dict[str, Dict[str, Any]],
+) -> Dict[str, Any]:
+    """构建带标准提示话术的中断返回结构（handled_prompt=True，隐藏底层技术异常）。"""
+    return {
+        "ok": False,
+        "handled_prompt": True,
+        "error_type": error_type,
+        "role": role_label,
+        "intent": intent_name,
+        "runtime_context": runtime_ctx_summary,
+        "probe": {API_ORG_FEATURED_TASKS: probe_res},
+        "apis": apis,
+        "markdown": prompt_msg,
+        "output": prompt_msg,
+    }
+
+
+def _check_single_api_failure(
+    api_res: Dict[str, Any],
+    *,
+    role_label: str,
+    intent_name: str,
+    runtime_ctx_summary: Dict[str, Any],
+    probe_res: Dict[str, Any],
+    apis: Dict[str, Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """检查非十件事单查询分支接口状态：区分入参异常(3200)与网络/HTTP不可用。"""
+    if _classify_featured_probe_role(api_res) == "invalid_input":
+        return _make_prompt_error_result(
+            error_type="INVALID_INPUT_INFO",
+            prompt_msg=MSG_INVALID_USER_OR_ORG,
+            role_label=role_label,
+            intent_name=intent_name,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=probe_res,
+            apis=apis,
+        )
+    if not api_res.get("success"):
+        return _make_prompt_error_result(
+            error_type="API_UNAVAILABLE",
+            prompt_msg=MSG_API_UNAVAILABLE,
+            role_label=role_label,
+            intent_name=intent_name,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=probe_res,
+            apis=apis,
+        )
+    return None
+
+
 def _run_personal_uncontacted_flow(
     apis_dir: Path,
     context_params: Dict[str, Any],
@@ -1120,20 +1179,16 @@ def _run_personal_uncontacted_flow(
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
     )
-    if _classify_featured_probe_role(r_uncontacted) == "invalid_input":
-        prompt_msg = MSG_INVALID_USER_OR_ORG
-        return {
-            "ok": False,
-            "handled_prompt": True,
-            "error_type": "INVALID_INPUT_INFO",
-            "role": role_label,
-            "intent": "deposit_relay_uncontacted",
-            "runtime_context": runtime_ctx_summary,
-            "probe": {API_ORG_FEATURED_TASKS: probe_res},
-            "personal_apis": {API_MGR_DEPOSIT_RELAY_UNCONTACTED: r_uncontacted},
-            "markdown": prompt_msg,
-            "output": prompt_msg,
-        }
+    err_out = _check_single_api_failure(
+        r_uncontacted,
+        role_label=role_label,
+        intent_name="deposit_relay_uncontacted",
+        runtime_ctx_summary=runtime_ctx_summary,
+        probe_res=probe_res,
+        apis={API_MGR_DEPOSIT_RELAY_UNCONTACTED: r_uncontacted},
+    )
+    if err_out is not None:
+        return err_out
     relay_form = generate_deposit_relay_form_result(r_uncontacted)
     return {
         "ok": True,
@@ -1175,20 +1230,16 @@ def _run_featured_only_flow(
         )
         intent_name = "personal_featured"
 
-    if _classify_featured_probe_role(r_featured) == "invalid_input":
-        prompt_msg = MSG_INVALID_USER_OR_ORG
-        return {
-            "ok": False,
-            "handled_prompt": True,
-            "error_type": "INVALID_INPUT_INFO",
-            "role": role_label,
-            "intent": intent_name,
-            "runtime_context": runtime_ctx_summary,
-            "probe": {API_ORG_FEATURED_TASKS: probe_res},
-            "apis": {target_api: r_featured},
-            "markdown": prompt_msg,
-            "output": prompt_msg,
-        }
+    err_out = _check_single_api_failure(
+        r_featured,
+        role_label=role_label,
+        intent_name=intent_name,
+        runtime_ctx_summary=runtime_ctx_summary,
+        probe_res=probe_res,
+        apis={target_api: r_featured},
+    )
+    if err_out is not None:
+        return err_out
 
     text = format_featured_report(r_featured, is_org=is_org)
     return {
@@ -1224,20 +1275,16 @@ def _run_deposit_relay_only_flow(
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
     )
-    if _classify_featured_probe_role(r_relay) == "invalid_input":
-        prompt_msg = MSG_INVALID_USER_OR_ORG
-        return {
-            "ok": False,
-            "handled_prompt": True,
-            "error_type": "INVALID_INPUT_INFO",
-            "role": role_label,
-            "intent": intent_name,
-            "runtime_context": runtime_ctx_summary,
-            "probe": {API_ORG_FEATURED_TASKS: probe_res},
-            "apis": {target_api: r_relay},
-            "markdown": prompt_msg,
-            "output": prompt_msg,
-        }
+    err_out = _check_single_api_failure(
+        r_relay,
+        role_label=role_label,
+        intent_name=intent_name,
+        runtime_ctx_summary=runtime_ctx_summary,
+        probe_res=probe_res,
+        apis={target_api: r_relay},
+    )
+    if err_out is not None:
+        return err_out
 
     text = format_deposit_relay_report(r_relay, is_org=is_org)
     return {
@@ -1288,23 +1335,30 @@ def _run_combined_summary_flow(
         ssl_verify_override=ssl_verify_override,
         timeout=timeout,
     )
+    apis_pair = {relay_api: r_relay, featured_api: r_featured}
     if (
         _classify_featured_probe_role(r_featured) == "invalid_input"
         or _classify_featured_probe_role(r_relay) == "invalid_input"
     ):
-        prompt_msg = MSG_INVALID_USER_OR_ORG
-        return {
-            "ok": False,
-            "handled_prompt": True,
-            "error_type": "INVALID_INPUT_INFO",
-            "role": role_label,
-            "intent": intent_name,
-            "runtime_context": runtime_ctx_summary,
-            "probe": {API_ORG_FEATURED_TASKS: probe_res},
-            "apis": {relay_api: r_relay, featured_api: r_featured},
-            "markdown": prompt_msg,
-            "output": prompt_msg,
-        }
+        return _make_prompt_error_result(
+            error_type="INVALID_INPUT_INFO",
+            prompt_msg=MSG_INVALID_USER_OR_ORG,
+            role_label=role_label,
+            intent_name=intent_name,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=probe_res,
+            apis=apis_pair,
+        )
+    if not r_featured.get("success") and not r_relay.get("success"):
+        return _make_prompt_error_result(
+            error_type="API_UNAVAILABLE",
+            prompt_msg=MSG_API_UNAVAILABLE,
+            role_label=role_label,
+            intent_name=intent_name,
+            runtime_ctx_summary=runtime_ctx_summary,
+            probe_res=probe_res,
+            apis=apis_pair,
+        )
     text = generate_personal_summary_report(
         relay_res=r_relay,
         featured_res=r_featured,
@@ -1316,7 +1370,7 @@ def _run_combined_summary_flow(
         "intent": intent_name,
         "runtime_context": runtime_ctx_summary,
         "probe": {API_ORG_FEATURED_TASKS: probe_res},
-        "apis": {relay_api: r_relay, featured_api: r_featured},
+        "apis": apis_pair,
         "markdown": text,
         "output": text,
     }
@@ -1397,7 +1451,7 @@ def run_role_aware_workflow(
         }
 
     if role_kind == "unavailable":
-        prompt_msg = "暂时无法获取触客数据，请稍后重试"
+        prompt_msg = MSG_API_UNAVAILABLE
         return {
             "ok": False,
             "handled_prompt": True,

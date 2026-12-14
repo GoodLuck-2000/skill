@@ -1,6 +1,6 @@
 ---
 name: ym-deposit-reminder
-version: 0.0.32
+version: 0.0.34
 description: "查询银行“红字网点”每日必办十件事完成情况、个人或机构全体客户经理的精选客户与存款接力棒完成情况，以及定期到期未联系客户名单。当用户询问网点必办十件事或十项任务进展、定期到期需要联系的客户明细、或查询个人及机构下所有客户经理今日精选客户或存款接力棒完成情况时使用。"
 ---
 
@@ -44,7 +44,17 @@ PY_BIN=".skills/ym-deposit-reminder/scripts/.venv/bin/python3"; [ -x "$PY_BIN" ]
 
 **场景 1：网点主任询问“查询今日网点必办十件事完成情况”（或“必办十件事”）**
 - 命令：`"$PY_BIN" -B ".skills/ym-deposit-reminder/scripts/task_evaluator.py" --question "必办十件事" --intent ten_tasks`
-- 回复模板（原样输出 `stdout`）：`<result><depositForm>[x1,x2,...,x10]</depositForm></result>`
+- 回复模板（原样输出 `stdout`，含数组标签与真实完成统计提示）：
+```text
+<result><depositForm>[x1,x2,...,x10]</depositForm></result>
+
+【触客提示】已完成。
+当前十件事状态为：已完成 <X> 项、未完成 <Y> 项。
+
+下一步可选：
+
+- 发送 “汇总今日完成情况”
+```
 
 **场景 2：网点主任或客户经理询问“我今天有哪些定期到期客户需要联系”**
 - 命令：`"$PY_BIN" -B ".skills/ym-deposit-reminder/scripts/task_evaluator.py" --question "我今天有哪些定期到期客户需要联系" --intent deposit_relay_uncontacted`
@@ -67,7 +77,9 @@ PY_BIN=".skills/ym-deposit-reminder/scripts/.venv/bin/python3"; [ -x "$PY_BIN" ]
 - 回复模板（原样输出 `stdout`，不含角色）：`您所在机构今日到期已联系线索数为<num>，到期金额汇总为<totalCrbal>万元`
 
 **场景 7：员工号或机构号异常**
-- 回复（原样输出 `stdout`）：`员工或机构信息有误，请稍后重试。`
+- `resCode=3200` 且 `resMessage="错误的员工号"`（原样输出 `stdout`）：`您当前角色无法查询相关内容，请联系对应角色人员使用`
+- `resCode=3200` 且 `resMessage="找不到eimo机构号对应dcrm机构号！"`（原样输出 `stdout`）：`机构信息有误，请稍后重试`
+- 其他 `resCode=3200` 或参数缺失（原样输出 `stdout`）：`员工或机构信息有误，请稍后重试。`
 
 **场景 8：客户经理越权询问机构级统计或网点必办十件事**
 - 回复（原样输出 `stdout`）：`您当前角色无法查询相关内容，请联系对应角色人员使用。`

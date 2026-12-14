@@ -8,12 +8,13 @@
   1. 初始角色探测：先调用精选线索机构级接口 ZHDCRMXX7182168734 (dcrm_org_featured_task_count)：
      - resCode="0" -> 确定角色为【网点主任】；
      - resCode=3200 且 resMessage 含 "当前用户非营销人角色" -> 确定角色为【客户经理】；
-     - resCode=3200 且为 "找不到eimo机构号对应dcrm机构号" / "错误的员工号" 等其他错误 ->
-       直接终止后续流程，输出 "员工或机构信息有误，请稍后重试。"。
+     - resCode=3200 且 resMessage 含 "错误的员工号" -> 终止流程，输出 "您当前角色无法查询相关内容，请联系对应角色人员使用"；
+     - resCode=3200 且 resMessage 含 "找不到eimo机构号对应dcrm机构号" -> 终止流程，输出 "机构信息有误，请稍后重试"；
+     - 其他 resCode=3200 -> 直接终止流程，输出 "员工或机构信息有误，请稍后重试。"。
   2. 角色确定后，匹配用户预设问题（支持近义问法与 --intent）：
      - [网点主任 + 十件事] (ten_tasks / auto 默认):
        保持原有十件事逻辑：先查 db_org_daily_task_query，命中直接返回；仅首次为空时采集 1~10 项并调 db_org_daily_task_save 落库，
-       输出 <result><depositForm>[...]</depositForm></result>。
+       输出 <result><depositForm>[...]</depositForm></result> 及真实完成统计与下一步可选提示。
      - [网点主任 / 客户经理 + 定期到期未联系客户详情] (deposit_relay_uncontacted):
        调 ZHDCRMXX1970371710 (dcrm_mgr_deposit_relay_uncontacted)，输出 <result><depositRelayForm>[...]</depositRelayForm></result>。
      - [网点主任 / 客户经理 + 个人精选客户完成情况] (personal_featured):
@@ -57,6 +58,8 @@ API_CALLER_PATH = Path(__file__).resolve().parent / "api_caller.py"
 DEFAULT_APIS_DIR = SKILL_ROOT / "references" / "apis"
 
 MSG_INVALID_USER_OR_ORG = "员工或机构信息有误，请稍后重试。"
+MSG_INVALID_STAFF_ROLE = "您当前角色无法查询相关内容，请联系对应角色人员使用"
+MSG_INVALID_ORG = "机构信息有误，请稍后重试"
 MSG_PERMISSION_DENIED = "您当前角色无法查询相关内容，请联系对应角色人员使用。"
 MSG_API_UNAVAILABLE = "暂时无法获取触客数据，请稍后重试"
 
@@ -707,14 +710,34 @@ def evaluate_task(task_id: int, api_map: Dict[str, Dict[str, Any]]) -> Dict[str,
     )
 
 
-def generate_deposit_form_result(results: List[Dict[str, Any]]) -> str:
-    """生成网点主任视角的固定十项状态结果：<result><depositForm>[...]</depositForm></result>（0未完成，1已完成）。"""
+def _extract_ten_task_statuses(results: List[Dict[str, Any]]) -> List[int]:
+    """按 1~10 项顺序提取长度为 10 的 0/1 状态列表。"""
     res_map = {int(r.get("task_no") or r.get("task_id")): r for r in results}
-    statuses = [
+    return [
         1 if int((res_map.get(tid) or {}).get("status", 0)) == 1 else 0
         for tid in range(1, 11)
     ]
+
+
+def generate_deposit_form_result(results: List[Dict[str, Any]]) -> str:
+    """生成网点主任视角的固定十项状态结果：<result><depositForm>[...]</depositForm></result>（0未完成，1已完成）。"""
+    statuses = _extract_ten_task_statuses(results)
     return f"<result><depositForm>[{','.join(str(s) for s in statuses)}]</depositForm></result>"
+
+
+def generate_ten_tasks_output(results: List[Dict[str, Any]]) -> str:
+    """生成网点主任十件事最终输出：<result><depositForm> 标签 + 真实完成项统计与下一步提示。"""
+    statuses = _extract_ten_task_statuses(results)
+    deposit_form = f"<result><depositForm>[{','.join(str(s) for s in statuses)}]</depositForm></result>"
+    completed_cnt = sum(statuses)
+    pending_cnt = len(statuses) - completed_cnt
+    return (
+        f"{deposit_form}\n\n"
+        f"【触客提示】已完成。\n"
+        f"当前十件事状态为：已完成 {completed_cnt} 项、未完成 {pending_cnt} 项。\n\n"
+        f"下一步可选：\n\n"
+        f"- 发送 “汇总今日完成情况”"
+    )
 
 
 def generate_director_markdown_report(
@@ -965,19 +988,38 @@ def _classify_featured_probe_role(probe_res: Dict[str, Any]) -> str:
     依据精选客户机构级接口返回值判定用户角色与异常状态：
       - resCode="0"（或 0） -> director（网点主任）
       - resCode=3200（或非 0）且 resMessage 含 "当前用户非营销人角色" -> manager（客户经理）
-      - resCode=3200（或非 0）其他情况（如 "找不到eimo机构号对应dcrm机构号" / "错误的员工号"） -> invalid_input
+      - resCode=3200（或非 0）且 resMessage 含 "错误的员工号" -> invalid_staff
+      - resCode=3200（或非 0）且 resMessage 含 "找不到eimo机构号对应dcrm机构号" -> invalid_org
+      - resCode=3200（或非 0）其他业务异常 -> invalid_input
       - 无 resCode 且请求失败 -> unavailable
     """
     res_code, res_msg = _extract_envelope_status(probe_res)
     if res_code is not None:
         if res_code in _SUCCESS_CODES:
             return "director"
+        norm_msg = re.sub(r"\s+", "", res_msg).lower()
         if "非营销人角色" in res_msg:
             return "manager"
+        if "错误的员工号" in res_msg:
+            return "invalid_staff"
+        if "找不到eimo机构号对应dcrm机构号" in norm_msg:
+            return "invalid_org"
         return "invalid_input"
     if probe_res.get("success"):
         return "director"
     return "unavailable"
+
+
+_INVALID_INPUT_PROMPT_MAP: Dict[str, Tuple[str, str]] = {
+    "invalid_staff": ("INVALID_STAFF_ROLE", MSG_INVALID_STAFF_ROLE),
+    "invalid_org": ("INVALID_ORG_INFO", MSG_INVALID_ORG),
+    "invalid_input": ("INVALID_INPUT_INFO", MSG_INVALID_USER_OR_ORG),
+}
+
+
+def _resolve_invalid_input_error(role_kind: str) -> Optional[Tuple[str, str]]:
+    """将员工号 / 机构号异常枚举映射为 (error_type, 标准对外提示语)。"""
+    return _INVALID_INPUT_PROMPT_MAP.get(role_kind)
 
 
 def _to_compact_date(raw_date: str) -> str:
@@ -1188,11 +1230,13 @@ def _check_single_api_failure(
     probe_res: Dict[str, Any],
     apis: Dict[str, Dict[str, Any]],
 ) -> Optional[Dict[str, Any]]:
-    """检查非十件事单查询分支接口状态：区分入参异常(3200)与网络/HTTP不可用。"""
-    if _classify_featured_probe_role(api_res) == "invalid_input":
+    """检查非十件事单查询分支接口状态：区分员工号异常 / 机构号异常 / 其他入参异常与网络/HTTP不可用。"""
+    invalid_err = _resolve_invalid_input_error(_classify_featured_probe_role(api_res))
+    if invalid_err is not None:
+        err_type, prompt_msg = invalid_err
         return _make_prompt_error_result(
-            error_type="INVALID_INPUT_INFO",
-            prompt_msg=MSG_INVALID_USER_OR_ORG,
+            error_type=err_type,
+            prompt_msg=prompt_msg,
             role_label=role_label,
             intent_name=intent_name,
             runtime_ctx_summary=runtime_ctx_summary,
@@ -1387,13 +1431,15 @@ def _run_combined_summary_flow(
         timeout=timeout,
     )
     apis_pair = {relay_api: r_relay, featured_api: r_featured}
-    if (
-        _classify_featured_probe_role(r_featured) == "invalid_input"
-        or _classify_featured_probe_role(r_relay) == "invalid_input"
-    ):
+    invalid_err = (
+        _resolve_invalid_input_error(_classify_featured_probe_role(r_featured))
+        or _resolve_invalid_input_error(_classify_featured_probe_role(r_relay))
+    )
+    if invalid_err is not None:
+        err_type, prompt_msg = invalid_err
         return _make_prompt_error_result(
-            error_type="INVALID_INPUT_INFO",
-            prompt_msg=MSG_INVALID_USER_OR_ORG,
+            error_type=err_type,
+            prompt_msg=prompt_msg,
             role_label=role_label,
             intent_name=intent_name,
             runtime_ctx_summary=runtime_ctx_summary,
@@ -1441,7 +1487,9 @@ def run_role_aware_workflow(
       Step 1: 探测精选线索机构级接口 ZHDCRMXX7182168734 (dcrm_org_featured_task_count)
         - resCode="0" -> 网点主任（可用全部分支）
         - resCode=3200 且 resMessage 含 "当前用户非营销人角色" -> 客户经理（可用个人级 3 分支）
-        - 其他 resCode=3200（如找不到机构号/错误员工号）-> 直接终止并输出 "员工或机构信息有误，请稍后重试。"
+        - resCode=3200 且 resMessage 含 "错误的员工号" -> 终止并输出 "您当前角色无法查询相关内容，请联系对应角色人员使用"
+        - resCode=3200 且 resMessage 含 "找不到eimo机构号对应dcrm机构号" -> 终止并输出 "机构信息有误，请稍后重试"
+        - 其他 resCode=3200 -> 直接终止并输出 "员工或机构信息有误，请稍后重试。"
       Step 2: 角色确定后按问题意图分流（ten_tasks / deposit_relay_uncontacted /
               personal_featured / personal_deposit_relay / org_featured / org_deposit_relay /
               personal_summary / org_summary）。
@@ -1467,11 +1515,16 @@ def run_role_aware_workflow(
     }
 
     if not context_params.get("idUsap") or not context_params.get("codEimoOrg"):
-        prompt_msg = MSG_INVALID_USER_OR_ORG
+        if not context_params.get("idUsap") and not context_params.get("codEimoOrg"):
+            missing_type, prompt_msg = "MISSING_REQUIRED_PARAMS", MSG_INVALID_USER_OR_ORG
+        elif not context_params.get("idUsap"):
+            missing_type, prompt_msg = "MISSING_STAFF_ID", MSG_INVALID_STAFF_ROLE
+        else:
+            missing_type, prompt_msg = "MISSING_ORG_ID", MSG_INVALID_ORG
         return {
             "ok": False,
             "handled_prompt": True,
-            "error_type": "MISSING_REQUIRED_PARAMS",
+            "error_type": missing_type,
             "role": "未知",
             "runtime_context": runtime_ctx_summary,
             "markdown": prompt_msg,
@@ -1487,13 +1540,14 @@ def run_role_aware_workflow(
     )
     role_kind = _classify_featured_probe_role(r_probe_featured)
 
-    # 异常情况：找不到 eimo 机构号对应 dcrm 机构号 / 错误的员工号等
-    if role_kind == "invalid_input":
-        prompt_msg = MSG_INVALID_USER_OR_ORG
+    # 异常情况：错误的员工号 / 找不到eimo机构号对应dcrm机构号 等
+    invalid_err = _resolve_invalid_input_error(role_kind)
+    if invalid_err is not None:
+        err_type, prompt_msg = invalid_err
         return {
             "ok": False,
             "handled_prompt": True,
-            "error_type": "INVALID_INPUT_INFO",
+            "error_type": err_type,
             "role": "未知",
             "runtime_context": runtime_ctx_summary,
             "probe": {API_ORG_FEATURED_TASKS: r_probe_featured},
@@ -1601,6 +1655,7 @@ def run_role_aware_workflow(
     db_hit, db_results = _parse_db_query_response(r_db_query)
     if db_hit and db_results is not None:
         deposit_form = generate_deposit_form_result(db_results)
+        ten_tasks_out = generate_ten_tasks_output(db_results)
         md = generate_director_markdown_report(
             results=db_results,
             org_name=display_org,
@@ -1617,7 +1672,7 @@ def run_role_aware_workflow(
             "results": db_results,
             "deposit_form": deposit_form,
             "markdown": md,
-            "output": deposit_form,
+            "output": ten_tasks_out,
         }
 
     # B.2 仅当首次查询数据库为空时 -> 强制调用全部十件事业务接口（事项2 txtTask 汇总机构精选与存款接力棒2个汇总接口，不写多条客户经理明细；事项5汇总2个接口）
@@ -1654,6 +1709,7 @@ def run_role_aware_workflow(
         timeout=timeout,
     )
 
+    ten_tasks_out = generate_ten_tasks_output(results)
     md = generate_director_markdown_report(
         results=results,
         org_name=display_org,
@@ -1672,7 +1728,7 @@ def run_role_aware_workflow(
         "results": results,
         "deposit_form": deposit_form,
         "markdown": md,
-        "output": deposit_form,
+        "output": ten_tasks_out,
     }
 
 

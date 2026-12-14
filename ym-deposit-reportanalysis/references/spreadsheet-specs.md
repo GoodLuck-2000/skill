@@ -55,13 +55,13 @@ JSON
 ```
 
 - 支持内联 `data` 或外部 `data_source`（`.csv`/`.tsv`/`.json`），严禁 `round()` 截断原始数值精度；支持公式字符串（`=SUM(...)`）。
-- 渲染后自动调用 `autofit_xlsx.py`（ASCII=`1.0`、中文/全角=`2.1`、加粗×`1.1`、余量 `+4`，最小 `8`、最大 `50`，超宽自动 `wrap_text=True` 并撑高行高）、`recalc_audit.py` 与强制 `finalize_delivery` 归档。
+- 渲染后自动调用 `autofit_xlsx.py`（ASCII=`1.0`、中文/全角=`2.1`、加粗×`1.1`，数值/日期按 `number_format` 含千分位/正负号括号及字号留足安全边距且**不对数字折行**，无缓存公式按格式兜底至少 `14`–`20` 列宽，长文本超宽自动 `wrap_text=True` 并撑高行高）、`recalc_audit.py` 与强制 `finalize_delivery` 归档。
 - 独立调整列宽：`".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/autofit_xlsx.py" --file ./目标.xlsx [--sheet Sheet1]`。
 
 ## 3. 原格式无损修改 / 存款模板填报 (`scripts/edit_xlsx.py`)
 
 ```sh
-".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/edit_xlsx.py" --input ./存款统计模板.xlsx --ops - --output "6月个人存款统计表.xlsx" <<'JSON'
+".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/edit_xlsx.py" --input ./存款统计模板.xlsx --ops - --output "存款统计模板_已填充.xlsx" <<'JSON'
 {
   "sheets": {
     "分行汇总": {
@@ -84,8 +84,8 @@ JSON
 ```
 
 - **`--ops` 参数规范（严禁裸数组与超长参数）**：必须使用 `--ops - <<'JSON'`（或已核实的 `./ops.json` 文件）传递 `{"sheets": {"工作表名": ...}}` JSON 对象，**禁止把超长 JSON 字符串直接跟在 `--ops` 后面，也禁止传 `[{"row":6,"col":2,"value":...}]` 裸数组**；若需按 `(row, col)` 循环回填大批量分散单元格，直接改用 `run_py.py - <<'PY'` + `openpyxl` + `xlsx_delivery.save_workbook_delivery()`。
-- 100% 保留原文件样式、合并单元格、公式、图表、条件格式与冻结窗格；`update_cells` 只改 `.value`；写入合并区域自动定位左上角主单元格；`write_tables` 支持 `overwrite` 与 `insert`（插入时自动下移下方合并区域并克隆参考行样式）；传 `--autofit-modified` 时对修改列只扩不缩。
-- 完成后自动运行 `recalc_audit.py` 并强制归档（默认拒绝覆盖 `--input`，除非显式传 `--in-place`）。
+- 100% 保留原文件样式、合并单元格、公式、图表、条件格式与冻结窗格；`update_cells` 只改 `.value`；写入合并区域自动定位左上角主单元格；`write_tables` 支持 `overwrite` 与 `insert`（插入时自动下移下方合并区域并克隆参考行样式）；默认启用 `--autofit-modified`（可用 `--no-autofit-modified` 关闭），对修改列及含公式列执行“只扩不缩”列宽自适应（保留已设自动换行的备注列宽，防止数字/公式显示 `#####`）。
+- 完成后自动运行 `recalc_audit.py` 并强制归档（**严禁覆盖 `--input`、`--protect-input` 或 `./` 中已存在的任何原文件——`--in-place` 已禁用，必须指定全新 `--output` 文件名如 `<原模板名>_已填充.xlsx`**）。
 
 ## 4. 轻量核验与可选重算门禁 (`scripts/recalc_audit.py`)
 
@@ -109,7 +109,7 @@ JSON
   ls -la ./ ./tmp/ && ".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/run_py.py" "./tmp/extract_cohort_data.py"
   ```
 - 复杂脚本严禁直接 `wb.save("最终.xlsx")` 或 `df.to_excel()`，须调用：
-  - `xlsx_delivery.save_workbook_delivery(wb, "最终.xlsx", protected_inputs=[...], source_path=...)`
+  - `xlsx_delivery.save_workbook_delivery(wb, "<原模板名>_已填充.xlsx", protected_inputs=[...], source_path=...)`（`run_py.py` 与 `xlsx_delivery` 会自动追踪已打开的模板/源文件并拦截 `wb.save` 或同名覆盖 `./` 现存文件，输出必须为全新文件名）
   - `xlsx_delivery.save_dataframe_delivery(df_or_dict, "最终.xlsx", protected_inputs=[...])`
   - 或写暂存文件后执行：`run_xlsx_task.py deliver ./暂存.xlsx "最终.xlsx" --protect-input ./原件.xlsx --remove-staged --compact-receipt`。
 

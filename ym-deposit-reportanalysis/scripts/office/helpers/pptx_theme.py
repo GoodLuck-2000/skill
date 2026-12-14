@@ -64,7 +64,7 @@ def _masters(files: Mapping[str, bytes]) -> list[str]:
 
 
 _PRESENTATION = "ppt/presentation.xml"
-_NOTES_MASTERS = "ppt/notesMasters/"
+NOTES_MASTERS_PREFIX = "ppt/notesMasters/"
 _IGNORABLE_RE = re.compile(r"<!--.*?-->|<\?.*?\?>", re.DOTALL)
 _AFTER_SLDIDLST_RE = re.compile(
     r"<p:sldIdLst\b(?:[^>]*/>|[^>]*>.*?</p:sldIdLst\s*>)\s*(<[^>\s/]+)", re.DOTALL
@@ -87,7 +87,7 @@ def _shares(files: Mapping[str, bytes]):
             continue
         rels_path, element, theme = found
         if theme not in files:
-            continue  
+            continue
         if theme in owner:
             yield master, rels_path, element, theme, owner[theme]
         else:
@@ -95,10 +95,11 @@ def _shares(files: Mapping[str, bytes]):
 
 
 def _is_inert(master: str, inert_notes: bool) -> bool:
-    return inert_notes and master.startswith(_NOTES_MASTERS)
+    return inert_notes and master.startswith(NOTES_MASTERS_PREFIX)
 
 
 def find_shared_master_themes(files: Mapping[str, bytes]) -> list[str]:
+    """Report slide or notes masters that point to the same theme part."""
     return [
         f"{master} shares {theme} with {first}"
         for master, _, _, theme, first in _shares(files)
@@ -106,6 +107,7 @@ def find_shared_master_themes(files: Mapping[str, bytes]) -> list[str]:
 
 
 def live_shared_master_themes(files: Mapping[str, bytes]) -> list[str]:
+    """Report active shared-theme masters excluding inert notesMaster relationships."""
     inert_notes = _notes_master_share_is_inert(files)
     return [
         f"{master} shares {theme} with {first}"

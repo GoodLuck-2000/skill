@@ -10,16 +10,16 @@ import shutil
 import sys
 
 if __package__ in (None, ""):
-    _scripts_dir = str(Path(__file__).resolve().parent)
-    if _scripts_dir not in sys.path:
-        sys.path.insert(0, _scripts_dir)
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
 
-from _bootstrap import DependencyError, bootstrap, require_package
+from _bootstrap import DependencyError, bootstrap, require_package  # pylint: disable=wrong-import-position
+from archive_delivery import finalize_delivery, validate_delivery_output  # pylint: disable=wrong-import-position
+from artifact_files import reject_windows_or_parent_path  # pylint: disable=wrong-import-position
+import recalc as recalc_mod  # pylint: disable=wrong-import-position
 
 bootstrap()
-
-import recalc as recalc_mod
-from xlsx_delivery import reject_windows_or_parent_path
 
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 _NUMERIC_TEXT_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
@@ -69,6 +69,112 @@ def _find_libreoffice() -> str | None:
     return shutil.which("soffice") or shutil.which("libreoffice")
 
 
+def _run_or_skip_recalc(
+    path: Path,
+    has_formulas: bool,
+    do_recalc: bool,
+    timeout: int,
+    warnings: list[dict | str],
+) -> tuple[bool, dict | None]:
+    if do_recalc and has_formulas:
+        if _find_libreoffice() is None:
+            msg = "LibreOffice (soffice/libreoffice) unavailable; formula recalculation skipped, running static scan only"
+            print(f"recalc_audit warning: {msg}", file=sys.stderr)
+            warnings.append({"type": "recalc_skipped", "message": msg})
+            return True, None
+        recalc_info = recalc_mod.recalc(str(path), timeout=timeout)
+        if "error" in recalc_info:
+            raise ValueError(f"Formula recalculation failed: {recalc_info['error']}")
+        if recalc_info.get("not_computed"):
+            nc = recalc_info["not_computed"]
+            warnings.append({
+                "type": "not_computed",
+                "count": nc.get("count", 0),
+                "locations": nc.get("locations", []),
+                "message": f"{nc.get('count', 0)} formula(s) could not be evaluated by LibreOffice",
+            })
+        return False, recalc_info
+    if not do_recalc and has_formulas:
+        warnings.append({"type": "recalc_skipped", "message": "LibreOffice formula recalculation skipped (lightweight static audit)"})
+        return True, None
+    return False, None
+
+
+def _build_val_grid(ws_val) -> dict[tuple[int, int], object]:
+    grid: dict[tuple[int, int], object] = {}
+    for r_idx, row_vals in enumerate(ws_val.iter_rows(values_only=True), start=1):
+        for c_idx, val in enumerate(row_vals, start=1):
+            if val is not None:
+                grid[(r_idx, c_idx)] = val
+    return grid
+
+
+def _inspect_audit_cell(
+    sname: str,
+    coord: str,
+    fml_val: object,
+    cached_val: object,
+    state: dict,
+) -> None:
+    formula = _formula_text(fml_val)
+    if formula is not None:
+        state["total_formulas"] += 1
+    err_token = _extract_error_token(cached_val)
+    if err_token is None and cached_val is None and formula is None:
+        err_token = _extract_error_token(fml_val)
+    if err_token is None and state["recalc_skipped"] and cached_val is None and formula is not None:
+        if _LITERAL_DIV0_RE.search(re.sub(r'"(?:""|[^"])*"', " ", formula)):
+            err_token = "#DIV/0!"
+    if err_token is not None:
+        state["errors"].append({
+            "sheet": sname,
+            "cell": coord,
+            "value": str(cached_val if cached_val is not None else err_token),
+            "error_type": err_token,
+            "formula": formula,
+        })
+        state["seen_coords"].add((sname, coord))
+        return
+    if formula is None and _is_number_stored_as_text(fml_val):
+        state["text_num_count"] += 1
+        if state["text_num_count"] <= _MAX_TEXT_NUMBER_WARNINGS:
+            state["warnings"].append({
+                "sheet": sname,
+                "cell": coord,
+                "value": fml_val,
+                "type": "number_stored_as_text",
+                "message": f"{sname}!{coord} stores numeric string {fml_val!r} as text",
+            })
+        else:
+            state["suppressed_text_num"] += 1
+
+
+def _append_recalc_struct_errors(recalc_info: dict | None, errors: list[dict], seen_coords: set[tuple[str, str]]) -> None:
+    if not (recalc_info and recalc_info.get("error_summary")):
+        return
+    for err_type, detail in recalc_info["error_summary"].items():
+        for loc in detail.get("locations", []):
+            if "!" not in loc:
+                errors.append({"sheet": loc, "cell": None, "value": err_type, "error_type": err_type, "formula": None})
+                continue
+            sname, coord = loc.split("!", 1)
+            if (sname, coord) not in seen_coords:
+                errors.append({"sheet": sname, "cell": coord, "value": err_type, "error_type": err_type, "formula": None})
+                seen_coords.add((sname, coord))
+
+
+def _scan_workbook_cells(wb_val, wb_fml, get_column_letter, state: dict) -> None:
+    try:
+        for sname in wb_fml.sheetnames:
+            val_grid = _build_val_grid(wb_val[sname])
+            for r_idx, row_vals in enumerate(wb_fml[sname].iter_rows(values_only=True), start=1):
+                for c_idx, fml_val in enumerate(row_vals, start=1):
+                    _inspect_audit_cell(sname, f"{get_column_letter(c_idx)}{r_idx}", fml_val, val_grid.get((r_idx, c_idx)), state)
+    finally:
+        wb_val.close()
+        wb_fml.close()
+
+
 def audit_workbook(
     file_path: str | Path,
     *,
@@ -77,162 +183,56 @@ def audit_workbook(
 ) -> dict:
     """Verify OOXML workbook statically by default, with optional LibreOffice formula recalculation."""
     openpyxl = require_package("openpyxl")
-
     path = Path(file_path)
     if not path.is_file():
         raise ValueError(f"Workbook file not found: {file_path}")
 
-    has_formulas = recalc_mod._has_formulas(str(path))
-    recalc_skipped = False
-    recalc_info: dict | None = None
+    has_formulas = recalc_mod.has_formulas(str(path))
     warnings: list[dict | str] = []
+    recalc_skipped, recalc_info = _run_or_skip_recalc(path, has_formulas, do_recalc, timeout, warnings)
+    state = {
+        "recalc_skipped": recalc_skipped,
+        "errors": [],
+        "warnings": warnings,
+        "seen_coords": set(),
+        "total_formulas": 0,
+        "text_num_count": 0,
+        "suppressed_text_num": 0,
+    }
+    _scan_workbook_cells(
+        openpyxl.load_workbook(path, data_only=True, read_only=True),
+        openpyxl.load_workbook(path, data_only=False, read_only=True),
+        require_package("openpyxl.utils", package_name="openpyxl").get_column_letter,
+        state,
+    )
 
-    if do_recalc and has_formulas:
-        lo_bin = _find_libreoffice()
-        if lo_bin is None:
-            recalc_skipped = True
-            msg = "LibreOffice (soffice/libreoffice) unavailable; formula recalculation skipped, running static scan only"
-            print(f"recalc_audit warning: {msg}", file=sys.stderr)
-            warnings.append({"type": "recalc_skipped", "message": msg})
-        else:
-            recalc_info = recalc_mod.recalc(str(path), timeout=timeout)
-            if "error" in recalc_info:
-                raise ValueError(f"Formula recalculation failed: {recalc_info['error']}")
-            if recalc_info.get("not_computed"):
-                nc = recalc_info["not_computed"]
-                warnings.append({
-                    "type": "not_computed",
-                    "count": nc.get("count", 0),
-                    "locations": nc.get("locations", []),
-                    "message": f"{nc.get('count', 0)} formula(s) could not be evaluated by LibreOffice",
-                })
-    elif not do_recalc and has_formulas:
-        recalc_skipped = True
-        warnings.append({"type": "recalc_skipped", "message": "LibreOffice formula recalculation skipped (lightweight static audit)"})
-
-    get_column_letter = require_package("openpyxl.utils", package_name="openpyxl").get_column_letter
-
-    wb_val = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    wb_fml = openpyxl.load_workbook(path, data_only=False, read_only=True)
-    errors: list[dict] = []
-    seen_coords: set[tuple[str, str]] = set()
-    total_formulas = 0
-    text_num_count = 0
-    suppressed_text_num = 0
-
-    try:
-        for sname in wb_fml.sheetnames:
-            ws_fml = wb_fml[sname]
-            ws_val = wb_val[sname]
-
-            val_grid: dict[tuple[int, int], object] = {}
-            for r_idx, row_vals in enumerate(ws_val.iter_rows(values_only=True), start=1):
-                for c_idx, val in enumerate(row_vals, start=1):
-                    if val is not None:
-                        val_grid[(r_idx, c_idx)] = val
-
-            for r_idx, row_vals in enumerate(ws_fml.iter_rows(values_only=True), start=1):
-                for c_idx, fml_val in enumerate(row_vals, start=1):
-                    coord = f"{get_column_letter(c_idx)}{r_idx}"
-                    formula = _formula_text(fml_val)
-                    if formula is not None:
-                        total_formulas += 1
-
-                    cached_val = val_grid.get((r_idx, c_idx))
-                    err_token = _extract_error_token(cached_val)
-                    if err_token is None and cached_val is None and formula is None:
-                        err_token = _extract_error_token(fml_val)
-                    if err_token is None and recalc_skipped and cached_val is None and formula is not None:
-                        no_str = re.sub(r'"(?:""|[^"])*"', " ", formula)
-                        if _LITERAL_DIV0_RE.search(no_str):
-                            err_token = "#DIV/0!"
-                    if err_token is not None:
-                        errors.append({
-                            "sheet": sname,
-                            "cell": coord,
-                            "value": str(cached_val if cached_val is not None else err_token),
-                            "error_type": err_token,
-                            "formula": formula,
-                        })
-                        seen_coords.add((sname, coord))
-                        continue
-
-                    if formula is None and _is_number_stored_as_text(fml_val):
-                        text_num_count += 1
-                        if text_num_count <= _MAX_TEXT_NUMBER_WARNINGS:
-                            warnings.append({
-                                "sheet": sname,
-                                "cell": coord,
-                                "value": fml_val,
-                                "type": "number_stored_as_text",
-                                "message": f"{sname}!{coord} stores numeric string {fml_val!r} as text",
-                            })
-                        else:
-                            suppressed_text_num += 1
-    finally:
-        wb_val.close()
-        wb_fml.close()
-
-    if suppressed_text_num > 0:
+    if state["suppressed_text_num"] > 0:
         warnings.append({
             "type": "number_stored_as_text_summary",
-            "suppressed_count": suppressed_text_num,
-            "total_count": text_num_count,
-            "message": f"{suppressed_text_num} additional numeric-text cells omitted (total={text_num_count}); non-fatal warning",
+            "suppressed_count": state["suppressed_text_num"],
+            "total_count": state["text_num_count"],
+            "message": f"{state['suppressed_text_num']} additional numeric-text cells omitted (total={state['text_num_count']}); non-fatal warning",
         })
-
-    # Include structural errors reported by recalc (e.g., unbalanced brackets, >31-char sheet names)
-    if recalc_info and recalc_info.get("error_summary"):
-        for err_type, detail in recalc_info["error_summary"].items():
-            for loc in detail.get("locations", []):
-                if "!" in loc:
-                    sname, coord = loc.split("!", 1)
-                    if (sname, coord) not in seen_coords:
-                        errors.append({
-                            "sheet": sname,
-                            "cell": coord,
-                            "value": err_type,
-                            "error_type": err_type,
-                            "formula": None,
-                        })
-                        seen_coords.add((sname, coord))
-                else:
-                    errors.append({
-                        "sheet": loc,
-                        "cell": None,
-                        "value": err_type,
-                        "error_type": err_type,
-                        "formula": None,
-                    })
-
+    _append_recalc_struct_errors(recalc_info, state["errors"], state["seen_coords"])
     return {
         "file": path.name,
         "has_formulas": has_formulas,
         "recalc_skipped": recalc_skipped,
-        "total_formulas": total_formulas,
-        "total_errors": len(errors),
-        "verification_done": len(errors) == 0,
-        "errors": errors,
+        "total_formulas": state["total_formulas"],
+        "total_errors": len(state["errors"]),
+        "verification_done": len(state["errors"]) == 0,
+        "errors": state["errors"],
         "warnings": warnings,
     }
 
 
 def main(argv=None) -> int:
+    """CLI entrypoint for workbook audit and optional archival."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--file", type=Path, required=True, help="target .xlsx/.xlsm/.xltx file path")
     recalc_group = parser.add_mutually_exclusive_group()
-    recalc_group.add_argument(
-        "--recalc",
-        dest="recalc",
-        action="store_true",
-        help="run LibreOffice recalculation before auditing (default: False)",
-    )
-    recalc_group.add_argument(
-        "--no-recalc",
-        dest="recalc",
-        action="store_false",
-        help="skip LibreOffice recalculation and run lightweight static audit (default)",
-    )
+    recalc_group.add_argument("--recalc", dest="recalc", action="store_true", help="run LibreOffice recalculation before auditing (default: False)")
+    recalc_group.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation and run lightweight static audit (default)")
     parser.set_defaults(recalc=False)
     parser.add_argument("--timeout", type=int, default=60, help="LibreOffice recalc timeout in seconds")
     parser.add_argument("--deliver", action="store_true", help="archive file if audit passes with zero errors")
@@ -246,15 +246,9 @@ def main(argv=None) -> int:
             if args.deliver:
                 report["archive_status"] = "not_attempted"
                 report["archive_user_notice"] = "公式存在错误，未执行归档；请先修复错误后重试。"
-            return _emit({
-                "status": "error",
-                "data": report,
-                "message": f"Audit found {report['total_errors']} formula error(s)",
-            }, 1)
+            return _emit({"status": "error", "data": report, "message": f"Audit found {report['total_errors']} formula error(s)"}, 1)
 
         if args.deliver:
-            from archive_delivery import finalize_delivery, validate_delivery_output
-
             target = validate_delivery_output(args.file.as_posix(), protected_inputs=args.protect_input)
             delivery = finalize_delivery(target, args.protect_input, status="verified")
             files = delivery.get("files", [])
@@ -270,7 +264,7 @@ def main(argv=None) -> int:
     except DependencyError as exc:
         print(f"recalc_audit error: {exc}", file=sys.stderr)
         return _emit({"status": "error", "data": {"error_code": "DEPENDENCY_ERROR"}, "message": str(exc)}, 1)
-    except Exception as exc:
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
         print(f"recalc_audit error: {exc}", file=sys.stderr)
         return _emit({"status": "error", "data": None, "message": str(exc)}, 1)
 

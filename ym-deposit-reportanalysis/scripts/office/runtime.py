@@ -1,26 +1,29 @@
 """Shared XLSX runtime checks without task-file or output-directory access."""
 from __future__ import annotations
 
+import importlib
 import importlib.util
 from pathlib import Path
 import re
 import shutil
 import sys
-import zlib
-from xml.parsers import expat
 from xml.etree import ElementTree as ET
+from xml.parsers import expat
+import zlib
 
 try:
-    _scripts_dir = str(Path(__file__).resolve().parents[1])
-    if _scripts_dir not in sys.path:
-        sys.path.insert(0, _scripts_dir)
-    from _bootstrap import patch_os_uname
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parents[1])
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+    from _bootstrap import patch_os_uname  # pylint: disable=wrong-import-position
 except ImportError:  # pragma: no cover
     def patch_os_uname() -> None:
+        """Fallback no-op when bootstrap helper is unavailable."""
         return None
 
 
 def check_runtime(*, require_openpyxl: bool = True, require_soffice: bool = False) -> bool:
+    """Verify Python runtime, XML parser, openpyxl, optional packages, and soffice."""
     patch_os_uname()
     checks_passed = True
     version = ".".join(map(str, sys.version_info[:3]))
@@ -35,7 +38,7 @@ def check_runtime(*, require_openpyxl: bool = True, require_soffice: bool = Fals
             print("zlib=failed")
         else:
             print("zlib=ok")
-    except Exception as exc:
+    except (zlib.error, OSError) as exc:
         checks_passed = False
         print(f"zlib=failed reason={exc}")
 
@@ -44,14 +47,14 @@ def check_runtime(*, require_openpyxl: bool = True, require_soffice: bool = Fals
         expat_version = tuple(map(int, match.groups())) if match else (0, 0, 0)
         print(f"expat={expat.EXPAT_VERSION} version_tuple={expat_version}")
         ET.fromstring(b"<runtime-check><ok/></runtime-check>")
-    except Exception as exc:
+    except (expat.ExpatError, ET.ParseError, ValueError) as exc:
         checks_passed = False
         print(f"expat-xml=failed reason={exc}")
 
     try:
-        import openpyxl
-        print(f"openpyxl={getattr(openpyxl, '__version__', 'ok')} available=True")
-    except Exception as exc:
+        openpyxl_mod = importlib.import_module("openpyxl")
+        print(f"openpyxl={getattr(openpyxl_mod, '__version__', 'ok')} available=True")
+    except (ImportError, AttributeError, OSError, RuntimeError, ValueError) as exc:
         print(f"openpyxl=missing available=False reason=DEPENDENCY_ERROR: {exc}")
         if require_openpyxl:
             checks_passed = False

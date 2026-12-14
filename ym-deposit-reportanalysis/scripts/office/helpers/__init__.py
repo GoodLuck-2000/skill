@@ -1,13 +1,14 @@
+"""Shared OOXML archive, XML text, and ZIP packaging helpers."""
 from __future__ import annotations
 
 import os
+from pathlib import Path, PureWindowsPath
 import posixpath
 import re
 import stat
 import tempfile
 import urllib.parse
 import zipfile
-from pathlib import Path, PureWindowsPath
 
 OOXML_FAMILY = {
     ".docx": "docx",
@@ -24,31 +25,16 @@ SLIDE_REL_TYPE = "http://schemas.openxmlformats.org/officeDocument/2006/relation
 
 
 def one_line(text: str, limit: int) -> str:
+    """Return printable single-line excerpt of text truncated to limit characters."""
     return "".join(c if c.isprintable() else c.encode("unicode_escape").decode() for c in text)[:limit]
 
 
 def names_another_root(name: str) -> bool:
+    """Return True if a path carries a drive or UNC root anchor."""
     return bool(PureWindowsPath(name).anchor)
 
 
-def opc_target(target: str, source_part: str, target_mode: str = "") -> str | None:
-    if not target:
-        return None
-    if target_mode.lower() == "external":
-        return None
-    target = urllib.parse.unquote(target)
-
-    if _SCHEME_RE.match(target):
-        return None
-
-    if "\\" in target:
-        raise ValueError(f"relationship target is not a POSIX part name: {target!r}")
-
-    if target.startswith("/"):
-        joined = target.lstrip("/")
-    else:
-        joined = posixpath.join(posixpath.dirname(source_part), target)
-
+def _normalize_opc_parts(joined: str, target: str) -> list[str]:
     parts: list[str] = []
     for segment in posixpath.normpath(joined).split("/"):
         if segment in ("", "."):
@@ -59,21 +45,37 @@ def opc_target(target: str, source_part: str, target_mode: str = "") -> str | No
             parts.pop()
         else:
             parts.append(segment)
+    return parts
 
+
+def opc_target(target: str, source_part: str, target_mode: str = "") -> str | None:
+    """Resolve an internal OPC relationship target relative to source_part."""
+    if not target or target_mode.lower() == "external":
+        return None
+    target = urllib.parse.unquote(target)
+    if _SCHEME_RE.match(target):
+        return None
+    if "\\" in target:
+        raise ValueError(f"relationship target is not a POSIX part name: {target!r}")
+
+    joined = target.lstrip("/") if target.startswith("/") else posixpath.join(posixpath.dirname(source_part), target)
+    parts = _normalize_opc_parts(joined, target)
     if not parts:
         raise ValueError(f"relationship target resolves to nothing: {target!r}")
-    if names_another_root("/".join(parts)):  
+    if names_another_root("/".join(parts)):
         raise ValueError(f"relationship target is not a part name: {target!r}")
     return "/".join(parts)
 
 
 def rels_source_part(rels_file: Path, unpacked_dir: Path) -> str:
+    """Infer the package part path owned by a .rels file inside unpacked_dir."""
     owner_dir = rels_file.parent.parent.relative_to(unpacked_dir)
     part = posixpath.join(owner_dir.as_posix(), rels_file.name[: -len(".rels")])
     return part[2:] if part.startswith("./") else part
 
 
 def part_text(data: bytes) -> str:
+    """Decode raw OOXML part bytes with surrogateescape fallback."""
     return data.decode("utf-8", "surrogateescape")
 
 
@@ -81,6 +83,7 @@ XML_SPACE = " \t\r\n"
 
 
 def rendered_text(text: str, preserve: bool) -> str:
+    """Return text as-is when xml:space='preserve', otherwise strip XML whitespace."""
     return text if preserve else text.strip(XML_SPACE)
 
 
@@ -93,6 +96,7 @@ def _is_relative_to(target: Path, base: Path) -> bool:
 
 
 def safe_extract(zf: zipfile.ZipFile, dest: Path) -> None:
+    """Extract zip archive members into dest while rejecting symlinks and path escapes."""
     dest = dest.resolve()
     for m in zf.infolist():
         if stat.S_ISLNK(m.external_attr >> 16):
@@ -106,11 +110,13 @@ def safe_extract(zf: zipfile.ZipFile, dest: Path) -> None:
 
 
 def folder_entries(package: Path) -> list[str]:
+    """List directory entries present inside a zip package."""
     with zipfile.ZipFile(package) as zf:
         return [info.filename for info in zf.infolist() if info.is_dir()]
 
 
 def rezip(src_dir: Path, out_path: Path) -> None:
+    """Repackage an unpacked OOXML directory into out_path atomically."""
     files = sorted(p for p in src_dir.rglob("*") if p.is_file())
     ct = src_dir / "[Content_Types].xml"
     fd, tmp_name = tempfile.mkstemp(

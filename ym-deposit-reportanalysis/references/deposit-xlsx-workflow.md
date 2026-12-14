@@ -55,13 +55,13 @@
 2. **优先使用 `edit_xlsx.py`**：
    - 使用 `update_cells` 更新固定格，使用 `write_tables` / `append_rows`（`clone_row_style=True`）动态写入机构明细行并自动下移下方合并区域。
    - **原始数值直接写入浮点数**，严禁 `round()` 截断；缺失数据保留空白（`None`）并在交付说明中列出，严禁填 `0`。
-   - 保护原件：`--input ./模板.xlsx` 与 `--output "成品文件名.xlsx"` 不能同名；如另附多个数据源表，如需单独归档校验可通过 `recalc_audit.py --protect-input` 或 `xlsx_delivery` 登记全部受保护输入。
+   - **严禁原地覆盖模板与源文件（已程序拦截 `--in-place` 及同名输出）**：`--input ./模板.xlsx` 与 `--output` 绝对不能同名，也不可与 `./` 下现存的任何上传文件同名，必须另存为全新文件名（如 `<原模板名>_已填充.xlsx` 或按统计主题命名，完成后 `./` 中同时保留原上传文件与新增成品文件）；另附数据源表一并通过 `--protect-input` / `protected_inputs` 保护。
 3. **复杂模板自定义 Python 脚本路径**：
    - 当模板涉及多 Sheet、跨数十家分行按代码对齐、或需同时读取多张源文件并向多个子表写入时：
      1. 先用 `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/cleanup_task.py" plan` 登记临时脚本与暂存文件（无 `.venv` 时用 `python3 -I -B`；见 [execution-and-cleanup.md](./execution-and-cleanup.md)）；自写脚本严禁命名为 `pandas.py`/`numpy.py`/`openpyxl.py`/`testing.py`/`test.py`；
      2. 在脚本中直接 `import openpyxl, pandas, deposit_calc, xlsx_delivery`（**不要在 `./` 下的自定义脚本里裸写 `from _bootstrap import bootstrap`**；读取单元格一律用 1-based `ws.cell(row=r, column=c).value` 或 `ws.iter_rows(values_only=True)`，禁写 `ws[row][col]`），调用前先用 `ls -la ./ ./tmp/` 查清脚本真实路径再用 `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/run_py.py" "<确认后的真实路径>"` 运行——`run_py.py` 会将 `site-packages` 置于本地目录之前防循环导入、自动注入 `<skill-root>/scripts` 并完成 `os.uname()` 沙箱引导；用 `openpyxl.load_workbook("模板.xlsx", data_only=False)` 打开模板（`.xlsm` 加 `keep_vba=True`；**严禁保存 `data_only=True` 打开的工作簿**）；
      3. 用 `deposit_calc` 计算与校验口径（字典分组/复合键取值一律用 `.get(key)` 避免缺键报 `KeyError`），向非公式单元格（遇合并区写入左上角锚点）赋值并确保每个新增公式单独设置 `number_format`；
-     4. 脚本末尾直接调用 `xlsx_delivery.save_workbook_delivery(wb, "成品.xlsx", protected_inputs=[...], source_path="模板.xlsx")`，自动完成数十毫秒级 OOXML/形状切片器检查、公式静态零错误扫描与强制归档（默认跳过 LibreOffice 冷启动重算，仅确需缓存公式值时加 `recalc=True`；返回 `verification_done=True` 与 `audit.total_errors == 0` 后，无需再额外跑 `recalc_audit.py` 或循环复核）。
+     4. 脚本末尾直接调用 `xlsx_delivery.save_workbook_delivery(wb, "<原模板名>_已填充.xlsx", protected_inputs=[...], source_path="模板.xlsx")`（默认 `autofit=True` 自动对窄数值/公式列做“只扩不缩”加宽防 `#####`；**严禁直接 `wb.save("模板.xlsx")` 或把 `"模板.xlsx"` 传给 `save_workbook_delivery`，`run_py.py` 与 `xlsx_delivery` 均会运行时拦截原地覆写**），自动完成数十毫秒级 OOXML/形状切片器检查、公式静态零错误扫描与强制归档（默认跳过 LibreOffice 冷启动重算，仅确需缓存公式值时加 `recalc=True`；返回 `verification_done=True` 与 `audit.total_errors == 0` 后，无需再额外跑 `recalc_audit.py` 或循环复核）。
 
 ### 场景 B：未提供模板，需新建存款统计表 / 辅助对照表
 
@@ -77,3 +77,4 @@
 1. **生成核对清单**：在 Python 核算阶段，同步记录每项核心指标的统计数值、同比/环比结果、排名结果、缺数项及口径备注（如上年同期年增量为负或零导致同比增速不计算、2 月稳定度环比不可得等）。
 2. **保留取数溯源依据**：在“口径说明 / 取数依据”附注或交付说明中保留关键字段对应的 `源文件!Sheet!单元格` 及计算公式。
 3. **严格遵守统计规则交付**：依据 [data-statistics.md](./data-statistics.md)（映射、口径辨析与异常边界）及 [operating-metrics.md](./operating-metrics.md)、[customer-cohort-attribution.md](./customer-cohort-attribution.md) 完成核验与输出，确保统计说明与交付 `.xlsx` 中的数值、符号和精度完全一致。
+4. **文末必附统计完成提示语**：只要调用了本 Skill，向用户输出的最终回复末尾须按照 [SKILL.md](../SKILL.md) 第 5 步要求，原文附上 `【数据统计】已完成` 及“下一步可选”提示语。

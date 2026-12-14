@@ -1207,6 +1207,213 @@ class XlsxV2ToolsTests(unittest.TestCase):
         self.assertIn("DEPENDENCY_ERROR", env_err.getvalue())
         self.assertIn("DO NOT run pip", env_err.getvalue())
 
+    def test_16_template_and_source_overwrite_protection(self):
+        import xlsx_delivery
+
+        # Simulate user uploading 2 source tables + 1 template file (3 files in ./).
+        for name, sheet_val in (("source1.xlsx", 100.0), ("source2.xlsx", 200.0)):
+            wb_s = openpyxl.Workbook()
+            ws_s = wb_s.active
+            ws_s["A1"], ws_s["B1"] = "机构", "余额"
+            ws_s["A2"], ws_s["B2"] = "一分行", sheet_val
+            wb_s.save(self.work / name)
+            wb_s.close()
+
+        wb_t = openpyxl.Workbook()
+        ws_t = wb_t.active
+        ws_t.title = "Sheet1"
+        ws_t["A1"], ws_t["B1"], ws_t["C1"] = "机构", "填报值", "双倍公式"
+        ws_t["A2"], ws_t["B2"], ws_t["C2"] = "一分行", None, "=B2*2"
+        wb_t.save(self.work / "template.xlsx")
+        wb_t.close()
+
+        src1_bytes = (self.work / "source1.xlsx").read_bytes()
+        src2_bytes = (self.work / "source2.xlsx").read_bytes()
+        tpl_bytes = (self.work / "template.xlsx").read_bytes()
+
+        ops_str = json.dumps({"sheets": {"Sheet1": {"update_cells": {"B2": 50.0}}}}, ensure_ascii=False)
+
+        # 1. edit_xlsx must reject overwriting --input (both with and without --in-place) and existing source files
+        for extra_args, out_name, err_sub in (
+            ([], "template.xlsx", "overwrite"),
+            (["--in-place"], "template.xlsx", "--in-place is disabled"),
+            ([], "source1.xlsx", "already exists"),
+        ):
+            with self.subTest(out_name=out_name, extra_args=extra_args):
+                p_bad = _run_cli(
+                    "edit_xlsx.py",
+                    ["--input", "template.xlsx", "--ops", ops_str, "--output", out_name, *extra_args],
+                    cwd=self.work,
+                )
+                self.assertNotEqual(p_bad.returncode, 0)
+                self.assertIn(err_sub, json.loads(p_bad.stdout)["message"])
+        self.assertEqual((self.work / "template.xlsx").read_bytes(), tpl_bytes)
+        self.assertEqual((self.work / "source1.xlsx").read_bytes(), src1_bytes)
+
+        # 2. render_xlsx must reject overwriting an existing uploaded file
+        render_cfg = json.dumps({"theme": "corporate_blue", "sheets": [{"name": "S1", "headers": [["A"]], "data": [[1]]}]})
+        p_rnd_bad = _run_cli("render_xlsx.py", ["--config", render_cfg, "--output", "template.xlsx"], cwd=self.work)
+        self.assertNotEqual(p_rnd_bad.returncode, 0)
+        self.assertIn("already exists", json.loads(p_rnd_bad.stdout)["message"])
+        self.assertEqual((self.work / "template.xlsx").read_bytes(), tpl_bytes)
+
+        # 3. run_py blocks direct wb.save('template.xlsx'), wb.save('source2.xlsx'), open('template.xlsx', 'wb'),
+        #    and xlsx_delivery.save_workbook_delivery(wb, 'template.xlsx') even without explicit source_path
+        for snippet in (
+            "import openpyxl\nwb = openpyxl.load_workbook('template.xlsx')\nwb['Sheet1']['B2'] = 1\nwb.save('template.xlsx')\n",
+            "import openpyxl\nwb = openpyxl.Workbook()\nwb.active['A1'] = 1\nwb.save('source2.xlsx')\n",
+            "open('template.xlsx', 'wb').write(b'corrupt')\n",
+            "import openpyxl, xlsx_delivery\nwb = openpyxl.load_workbook('template.xlsx')\nxlsx_delivery.save_workbook_delivery(wb, 'template.xlsx')\n",
+        ):
+            with self.subTest(snippet=snippet.splitlines()[-1]):
+                p_block = subprocess.run(
+                    [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+                    input=snippet,
+                    cwd=str(self.work),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+                self.assertNotEqual(p_block.returncode, 0)
+        self.assertEqual((self.work / "template.xlsx").read_bytes(), tpl_bytes)
+        self.assertEqual((self.work / "source2.xlsx").read_bytes(), src2_bytes)
+
+        # 4. Direct xlsx_delivery.save_workbook_delivery outside run_py also refuses overwriting existing ./ file
+        old_cwd = Path.cwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.work)
+        wb_direct = openpyxl.Workbook()
+        wb_direct.active["A1"] = "overwrite-test"
+        with self.assertRaisesRegex(ValueError, "already exists|overwrite"):
+            xlsx_delivery.save_workbook_delivery(wb_direct, "template.xlsx")
+        wb_direct.close()
+        self.assertEqual((self.work / "template.xlsx").read_bytes(), tpl_bytes)
+
+        # 5. Filling to a brand-new filename preserves all 3 original files and adds the 4th output file
+        p_ok = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "template.xlsx", "--ops", ops_str, "--output", "template_已填充.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_ok.returncode, 0, p_ok.stderr)
+        xlsx_names = sorted(p.name for p in self.work.glob("*.xlsx"))
+        self.assertEqual(xlsx_names, ["source1.xlsx", "source2.xlsx", "template.xlsx", "template_已填充.xlsx"])
+        self.assertEqual((self.work / "template.xlsx").read_bytes(), tpl_bytes)
+
+        # 6. Inside run_py, save_workbook_delivery with a NEW filename auto-protects opened template/sources
+        py_ok = (
+            "import json, openpyxl, xlsx_delivery\n"
+            "from unittest import mock\n"
+            "wb_s1 = openpyxl.load_workbook('source1.xlsx', read_only=True)\n"
+            "val = wb_s1.active.cell(row=2, column=2).value\n"
+            "wb_s1.close()\n"
+            "wb = openpyxl.load_workbook('template.xlsx')\n"
+            "wb['Sheet1']['B2'] = val\n"
+            "recorded = []\n"
+            "def fake_fin(output, protected_inputs, *, status, result=None):\n"
+            "    recorded.append((str(output), [str(p) for p in protected_inputs], status))\n"
+            "    return {'status': status, 'archive_status': 'success', 'files': [{'output': str(output), 'archive_output': f'output/q1/{output}', 'archive_status': 'copied', 'archive_verified': True}], 'warnings': []}\n"
+            "with mock.patch('xlsx_delivery.finalize_delivery', side_effect=fake_fin):\n"
+            "    res = xlsx_delivery.save_workbook_delivery(wb, 'custom_已填充.xlsx')\n"
+            "wb.close()\n"
+            "print(json.dumps({'status': res['status'], 'recorded': recorded}, ensure_ascii=False))\n"
+        )
+        p_custom = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+            input=py_ok,
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_custom.returncode, 0, p_custom.stderr)
+        custom_out = json.loads(p_custom.stdout.strip())
+        self.assertEqual(custom_out["status"], "edited")
+        prot_list = custom_out["recorded"][0][1]
+        self.assertIn("template.xlsx", prot_list)
+        self.assertIn("source1.xlsx", prot_list)
+        self.assertEqual((self.work / "template.xlsx").read_bytes(), tpl_bytes)
+        self.assertTrue((self.work / "custom_已填充.xlsx").is_file())
+
+    def test_17_autofit_prevents_hash_truncation_by_default(self):
+        import datetime
+        import xlsx_delivery
+
+        # 1. Formatted numeric/date display estimator covers parens, unit suffixes, and Excel serial dates
+        self.assertEqual(autofit_xlsx.format_display_text(-123456.78, '#,##0.00;(#,##0.00);"-"'), "(123,456.78)")
+        self.assertEqual(autofit_xlsx.format_display_text(12.34, '#,##0.00"亿元"'), "12.34亿元")
+        self.assertRegex(autofit_xlsx.format_display_text(46100, "yyyy-mm-dd"), r"^2026-\d{2}-\d{2}$")
+
+        # 2. edit_xlsx widens modified numeric cols AND dependent formula cols by default (without --autofit-modified)
+        #    while preserving wider cols and pre-wrapped note columns
+        tpl = self.work / "narrow_tpl.xlsx"
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Sheet1"
+        ws["A1"], ws["B1"], ws["C1"], ws["D1"], ws["E1"] = "机构", "余额", "合计公式", "口径说明", "宽列"
+        ws["A2"] = "一分行"
+        ws["B2"].number_format = "#,##0.00"
+        ws["C2"] = "=B2+100"
+        ws["C2"].number_format = "#,##0.00"
+        ws["D2"] = "这是一段很长的口径说明文字，保持自动换行且不强制撑爆既定列宽"
+        ws["D2"].alignment = Alignment(wrap_text=True)
+        ws["E2"] = "ok"
+        for col, w in (("A", 8.5), ("B", 8.5), ("C", 8.5), ("D", 20.0), ("E", 32.0)):
+            ws.column_dimensions[col].width = w
+        wb.save(tpl)
+        wb.close()
+
+        ops_str = json.dumps({"sheets": {"Sheet1": {"update_cells": {"B2": 123456789.12}}}}, ensure_ascii=False)
+        p_def = _run_cli("edit_xlsx.py", ["--input", "narrow_tpl.xlsx", "--ops", ops_str, "--output", "narrow_filled.xlsx"], cwd=self.work)
+        self.assertEqual(p_def.returncode, 0, p_def.stderr)
+        wb_out = openpyxl.load_workbook(self.work / "narrow_filled.xlsx", data_only=False)
+        ws_out = wb_out["Sheet1"]
+        self.assertGreaterEqual(ws_out.column_dimensions["B"].width, 18.0)
+        self.assertGreaterEqual(ws_out.column_dimensions["C"].width, 18.0)
+        self.assertEqual(ws_out.column_dimensions["D"].width, 20.0)
+        self.assertEqual(ws_out.column_dimensions["E"].width, 32.0)
+        self.assertFalse(ws_out["B2"].alignment and ws_out["B2"].alignment.wrap_text)
+        wb_out.close()
+
+        p_no = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "narrow_tpl.xlsx", "--ops", ops_str, "--output", "narrow_no_fit.xlsx", "--no-autofit-modified"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_no.returncode, 0, p_no.stderr)
+        wb_no = openpyxl.load_workbook(self.work / "narrow_no_fit.xlsx", data_only=False)
+        self.assertEqual(wb_no["Sheet1"].column_dimensions["B"].width, 8.5)
+        wb_no.close()
+
+        # 3. save_workbook_delivery widens narrow numeric/date/formula cols (only_widen=True) by default
+        wb_custom = openpyxl.Workbook()
+        ws_c = wb_custom.active
+        ws_c["A1"], ws_c["B1"], ws_c["C1"], ws_c["D1"] = "日期", "年增量", "双倍公式", "保留宽度"
+        ws_c["A2"] = datetime.date(2026, 8, 31)
+        ws_c["B2"] = -1234567.89
+        ws_c["B2"].number_format = '#,##0.00;(#,##0.00);"-"'
+        ws_c["C2"] = "=B2*2"
+        ws_c["C2"].number_format = "#,##0.00"
+        ws_c["D2"] = "备注"
+        ws_c.column_dimensions["D"].width = 28.0
+        with mock.patch("xlsx_delivery.finalize_delivery", side_effect=lambda o, p, status="verified": {"status": status, "archive_status": "success", "files": [{"output": str(o), "archive_output": f"output/q1/{o}", "archive_status": "copied", "archive_verified": True}], "warnings": []}):
+            orig_cwd = Path.cwd()
+            os.chdir(self.work)
+            try:
+                res_deliv = xlsx_delivery.save_workbook_delivery(wb_custom, "custom_autofit.xlsx")
+            finally:
+                os.chdir(orig_cwd)
+        self.assertEqual(res_deliv["status"], "verified")
+        wb_custom.close()
+
+        wb_chk = openpyxl.load_workbook(self.work / "custom_autofit.xlsx", data_only=False)
+        ws_chk = wb_chk.active
+        self.assertGreaterEqual(ws_chk.column_dimensions["A"].width, 14.0)
+        self.assertGreaterEqual(ws_chk.column_dimensions["B"].width, 17.0)
+        self.assertGreaterEqual(ws_chk.column_dimensions["C"].width, 18.0)
+        self.assertEqual(ws_chk.column_dimensions["D"].width, 28.0)
+        wb_chk.close()
+
 
 if __name__ == "__main__":
     unittest.main()

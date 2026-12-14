@@ -5,6 +5,7 @@ from __future__ import annotations
 import builtins
 from contextlib import redirect_stdout
 import errno
+import importlib
 import io
 import os
 from pathlib import Path
@@ -18,11 +19,21 @@ _SCRIPTS_DIR = str(_SCRIPTS_DIR_PATH)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.append(_SCRIPTS_DIR)
 
-from _bootstrap import bootstrap
+from _bootstrap import bootstrap  # pylint: disable=wrong-import-position
+from xlsx_delivery import (  # pylint: disable=wrong-import-position
+    host_desktop_path_hint,
+    register_runtime_input,
+    reject_windows_or_parent_path,
+    resolve_task_input_path,
+)
 
 bootstrap()
 
-from xlsx_delivery import host_desktop_path_hint, reject_windows_or_parent_path, resolve_task_input_path
+_EXCEL_EXTENSIONS = frozenset({".xlsx", ".xlsm", ".xltx", ".xls"})
+_PREEXISTING_EXCEL_FILES: set[Path] = set()
+_OPENED_EXCEL_SOURCES: set[Path] = set()
+_CREATED_EXCEL_IN_PROCESS: set[Path] = set()
+_PATCHED_REFS: dict[str, object] = {}
 
 _TEMP_SUBDIR_NAMES = ("tmp", ".tmp", "temp", "_tmp", "scratch")
 _CONTAINER_PREFIXES = ("workspace", "agent-workspace", "sandbox", "app")
@@ -50,146 +61,265 @@ _SKILL_PATH_MARKERS = frozenset({
 _OS_NON_SKILL_ROOTS = frozenset({"etc", "usr", "var", "bin", "sbin", "lib", "lib64", "proc", "sys", "dev", "boot"})
 
 
+def _resolve_abs_for_guard(path_arg: str | os.PathLike, cwd: Path | None = None) -> Path | None:
+    try:
+        raw = os.fspath(path_arg)
+    except TypeError:
+        return None
+    if not raw:
+        return None
+    p = Path(raw)
+    try:
+        if not p.is_absolute():
+            p = (cwd or Path.cwd()) / p
+        return p.resolve()
+    except OSError:
+        return None
+
+
+def _snapshot_preexisting_excel_files(cwd: Path) -> None:
+    """Record existing task-root Excel files at startup so scripts cannot overwrite uploaded inputs/templates."""
+    _PREEXISTING_EXCEL_FILES.clear()
+    _OPENED_EXCEL_SOURCES.clear()
+    _CREATED_EXCEL_IN_PROCESS.clear()
+    try:
+        entries = list(cwd.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        try:
+            if entry.is_file() and entry.suffix.lower() in _EXCEL_EXTENSIONS:
+                _PREEXISTING_EXCEL_FILES.add(entry.resolve())
+        except OSError:
+            continue
+
+
+def _raise_inplace_overwrite_error(target_abs: Path, via: str) -> None:
+    suggested = f"{target_abs.stem}_已填充{target_abs.suffix or '.xlsx'}"
+    raise PermissionError(
+        f"Refusing in-place overwrite of uploaded/existing workbook {target_abs.name!r} via {via}: "
+        "uploaded templates and data sources in ./ must stay untouched. "
+        f"Save to a NEW filename in ./ (for example {suggested!r}) via "
+        f"xlsx_delivery.save_workbook_delivery(wb, {suggested!r}, source_path={target_abs.name!r}, protected_inputs=[...])."
+    )
+
+
+def _guard_excel_write(file, mode) -> None:
+    if not isinstance(file, (str, os.PathLike)) or not isinstance(mode, str):
+        return
+    if not any(flag in mode for flag in ("w", "a", "x", "+")):
+        return
+    target_abs = _resolve_abs_for_guard(file)
+    if (
+        target_abs is not None
+        and target_abs.suffix.lower() in _EXCEL_EXTENSIONS
+        and target_abs not in _CREATED_EXCEL_IN_PROCESS
+        and (target_abs in _PREEXISTING_EXCEL_FILES or target_abs in _OPENED_EXCEL_SOURCES)
+    ):
+        _raise_inplace_overwrite_error(target_abs, f"open(..., mode={mode!r})")
+
+
+def _record_excel_read(path_arg) -> None:
+    if not isinstance(path_arg, (str, os.PathLike)):
+        return
+    opened_abs = _resolve_abs_for_guard(path_arg)
+    if (
+        opened_abs is not None
+        and opened_abs.suffix.lower() in _EXCEL_EXTENSIONS
+        and opened_abs not in _CREATED_EXCEL_IN_PROCESS
+        and opened_abs.is_file()
+    ):
+        _OPENED_EXCEL_SOURCES.add(opened_abs)
+        register_runtime_input(opened_abs)
+
+
 def _patch_read_open() -> None:
-    """Resolve Chinese/full-width punctuation mismatches on read-only open() when FileNotFoundError occurs."""
+    """Resolve smart-quote mismatches on read open() and guard pre-existing/loaded Excel files on write open()."""
     orig_open = builtins.open
-    if getattr(orig_open, "_patched_resolve_input", False):
+    if orig_open is _PATCHED_REFS.get("open"):
         return
 
-    def _safe_open(file, mode="r", buffering=-1, encoding=None, errors=None, newline=None, closefd=True, opener=None):
+    def _safe_open(file, *args, **kwargs):
+        mode = args[0] if args else kwargs.get("mode", "r")
+        _guard_excel_write(file, mode)
+        is_read_str = isinstance(file, (str, os.PathLike)) and isinstance(mode, str) and not any(
+            flag in mode for flag in ("w", "a", "x", "+")
+        )
         try:
-            return orig_open(
-                file,
-                mode,
-                buffering=buffering,
-                encoding=encoding,
-                errors=errors,
-                newline=newline,
-                closefd=closefd,
-                opener=opener,
-            )
+            handle = orig_open(file, *args, **kwargs)
+            if is_read_str:
+                _record_excel_read(file)
+            return handle
         except OSError as exc:
-            if (
-                exc.errno in (errno.ENOENT, errno.EINVAL)
-                and isinstance(file, (str, os.PathLike))
-                and isinstance(mode, str)
-                and not any(flag in mode for flag in ("w", "a", "x", "+"))
-            ):
+            if exc.errno in (errno.ENOENT, errno.EINVAL) and is_read_str:
                 try:
                     resolved, resolved_label = resolve_task_input_path(file, "file")
                 except ValueError:
                     resolved_label = None
                 if resolved_label is not None and not resolved.is_absolute() and resolved.is_file():
-                    return orig_open(
-                        resolved,
-                        mode,
-                        buffering=buffering,
-                        encoding=encoding,
-                        errors=errors,
-                        newline=newline,
-                        closefd=closefd,
-                        opener=opener,
-                    )
+                    handle = orig_open(resolved, *args, **kwargs)
+                    _record_excel_read(resolved)
+                    return handle
             raise
 
-    _safe_open._patched_resolve_input = True
+    _PATCHED_REFS["open"] = _safe_open
     builtins.open = _safe_open
     io.open = _safe_open
 
 
-def _patch_openpyxl_chartsheet() -> None:
-    """Apply openpyxl runtime compatibility patches (chartsheet bug, Worksheet.max_col, filename resolution)."""
+def _import_openpyxl_internals() -> dict[str, object] | None:
     try:
-        import openpyxl
-        from openpyxl.reader import excel as xl_reader
-        from openpyxl.packaging.relationship import RelationshipList, get_rels_path, get_dependents
-        from openpyxl.chartsheet import Chartsheet
-        from openpyxl.drawing.spreadsheet_drawing import SpreadsheetDrawing
-        from openpyxl.xml.functions import fromstring
-        from openpyxl.reader.drawings import find_images
-        from openpyxl.worksheet.worksheet import Worksheet
-        from openpyxl.worksheet._read_only import ReadOnlyWorksheet
-    except Exception:
+        rel_mod = importlib.import_module("openpyxl.packaging.relationship")
+        return {
+            "openpyxl": importlib.import_module("openpyxl"),
+            "xl_reader": importlib.import_module("openpyxl.reader.excel"),
+            "Workbook": importlib.import_module("openpyxl.workbook.workbook").Workbook,
+            "RelationshipList": rel_mod.RelationshipList,
+            "get_rels_path": rel_mod.get_rels_path,
+            "get_dependents": rel_mod.get_dependents,
+            "Chartsheet": importlib.import_module("openpyxl.chartsheet").Chartsheet,
+            "SpreadsheetDrawing": importlib.import_module("openpyxl.drawing.spreadsheet_drawing").SpreadsheetDrawing,
+            "fromstring": importlib.import_module("openpyxl.xml.functions").fromstring,
+            "find_images": importlib.import_module("openpyxl.reader.drawings").find_images,
+            "Worksheet": importlib.import_module("openpyxl.worksheet.worksheet").Worksheet,
+            "ReadOnlyWorksheet": importlib.import_module("openpyxl.worksheet._read_only").ReadOnlyWorksheet,
+        }
+    except (ImportError, AttributeError, OSError):
+        return None
+
+
+def _patch_worksheet_compat(ws_cls, ro_cls) -> None:
+    for cls in (ws_cls, ro_cls):
+        if not hasattr(cls, "max_col"):
+            cls.max_col = property(lambda self: self.max_column)
+    orig_getitem = getattr(ws_cls, "__getitem__", None)
+    if orig_getitem is None or orig_getitem is _PATCHED_REFS.get("ws_getitem"):
+        return
+    try:
+        empty_cell = importlib.import_module("openpyxl.cell.read_only").EMPTY_CELL
+    except (ImportError, AttributeError):
+        empty_cell = None
+
+    def _safe_getitem(self, key):
+        if (isinstance(key, int) and key <= 0) or (isinstance(key, str) and key.strip() == "0"):
+            raise IndexError(
+                f"openpyxl row index must be >= 1 (got {key!r}); "
+                "use ws.cell(row=r, column=c).value or ws.iter_rows(values_only=True)"
+            )
+        try:
+            return orig_getitem(self, key)
+        except IndexError as exc:
+            if "tuple index out of range" in str(exc) and empty_cell is not None:
+                ncols = max(1, min(int(getattr(self, "max_column", 1) or 1), 200))
+                return (empty_cell,) * ncols
+            raise
+
+    _PATCHED_REFS["ws_getitem"] = _safe_getitem
+    ws_cls.__getitem__ = _safe_getitem
+    ro_cls.__getitem__ = _safe_getitem
+
+
+def _patch_load_workbook(openpyxl_mod, xl_reader) -> None:
+    orig_load = getattr(openpyxl_mod, "load_workbook", None)
+    if orig_load is None or orig_load is _PATCHED_REFS.get("load_workbook"):
         return
 
-    for ws_cls in (Worksheet, ReadOnlyWorksheet):
-        if not hasattr(ws_cls, "max_col"):
-            ws_cls.max_col = property(lambda self: self.max_column)
-
-    orig_getitem = getattr(Worksheet, "__getitem__", None)
-    if orig_getitem is not None and not getattr(orig_getitem, "_patched_safe_getitem", False):
-        try:
-            from openpyxl.cell.read_only import EMPTY_CELL
-        except Exception:
-            EMPTY_CELL = None
-
-        def _safe_getitem(self, key):
-            if (isinstance(key, int) and key <= 0) or (isinstance(key, str) and key.strip() == "0"):
-                raise IndexError(
-                    f"openpyxl row index must be >= 1 (got {key!r}); "
-                    "use ws.cell(row=r, column=c).value or ws.iter_rows(values_only=True)"
-                )
+    def _safe_load_workbook(filename, *args, **kwargs):
+        actual_filename = filename
+        if isinstance(filename, (str, os.PathLike)):
             try:
-                return orig_getitem(self, key)
-            except IndexError as exc:
-                if "tuple index out of range" in str(exc) and EMPTY_CELL is not None:
-                    ncols = max(1, min(int(getattr(self, "max_column", 1) or 1), 200))
-                    return (EMPTY_CELL,) * ncols
-                raise
-
-        _safe_getitem._patched_safe_getitem = True
-        Worksheet.__getitem__ = _safe_getitem
-        ReadOnlyWorksheet.__getitem__ = _safe_getitem
-
-    orig_load_workbook = getattr(openpyxl, "load_workbook", None)
-    if orig_load_workbook is not None and not getattr(orig_load_workbook, "_patched_resolve_input", False):
-        def _safe_load_workbook(filename, *args, **kwargs):
-            if isinstance(filename, (str, os.PathLike)):
+                cand_exists = Path(filename).exists()
+            except OSError:
+                cand_exists = True
+            if not cand_exists:
                 try:
-                    candidate = Path(filename)
+                    resolved, resolved_label = resolve_task_input_path(filename, "workbook")
+                    if resolved_label is not None and resolved.is_file():
+                        actual_filename = resolved
+                except ValueError:
+                    pass
+        wb = orig_load(actual_filename, *args, **kwargs)
+        if isinstance(actual_filename, (str, os.PathLike)):
+            loaded_abs = _resolve_abs_for_guard(actual_filename)
+            if loaded_abs is not None and loaded_abs not in _CREATED_EXCEL_IN_PROCESS and loaded_abs.is_file():
+                _OPENED_EXCEL_SOURCES.add(loaded_abs)
+                register_runtime_input(loaded_abs)
+                try:
+                    setattr(wb, "_xlsx_source_path", loaded_abs)
+                except (AttributeError, TypeError):
+                    pass
+        return wb
+
+    _PATCHED_REFS["load_workbook"] = _safe_load_workbook
+    openpyxl_mod.load_workbook = _safe_load_workbook
+    xl_reader.load_workbook = _safe_load_workbook
+
+
+def _patch_workbook_save(workbook_cls) -> None:
+    orig_save = getattr(workbook_cls, "save", None)
+    if orig_save is None or orig_save is _PATCHED_REFS.get("wb_save"):
+        return
+
+    def _safe_wb_save(self, filename):
+        target_abs = _resolve_abs_for_guard(filename) if isinstance(filename, (str, os.PathLike)) else None
+        if target_abs is not None and target_abs not in _CREATED_EXCEL_IN_PROCESS:
+            src_attr = getattr(self, "_xlsx_source_path", None)
+            matches_self = False
+            if src_attr is not None:
+                try:
+                    matches_self = Path(src_attr).resolve() == target_abs
                 except OSError:
-                    candidate = None
-                if candidate is not None and not candidate.exists():
-                    try:
-                        resolved, resolved_label = resolve_task_input_path(filename, "workbook")
-                        if resolved_label is not None and resolved.is_file():
-                            filename = resolved
-                    except ValueError:
-                        pass
-            return orig_load_workbook(filename, *args, **kwargs)
+                    matches_self = False
+            if matches_self or target_abs in _OPENED_EXCEL_SOURCES or target_abs in _PREEXISTING_EXCEL_FILES:
+                _raise_inplace_overwrite_error(target_abs, "Workbook.save()")
+        orig_save(self, filename)
+        if target_abs is not None:
+            _CREATED_EXCEL_IN_PROCESS.add(target_abs)
 
-        _safe_load_workbook._patched_resolve_input = True
-        openpyxl.load_workbook = _safe_load_workbook
-        xl_reader.load_workbook = _safe_load_workbook
+    _PATCHED_REFS["wb_save"] = _safe_wb_save
+    workbook_cls.save = _safe_wb_save
 
-    orig_read_chartsheet = getattr(xl_reader.ExcelReader, "read_chartsheet", None)
-    if orig_read_chartsheet is None or getattr(orig_read_chartsheet, "_patched_chartsheet", False):
+
+def _patch_chartsheet_reader(xl_reader, mods: dict[str, object]) -> None:
+    orig_read = getattr(xl_reader.ExcelReader, "read_chartsheet", None)
+    if orig_read is None or orig_read is _PATCHED_REFS.get("read_chartsheet"):
         return
 
     def _safe_read_chartsheet(self, sheet, rel):
         try:
-            return orig_read_chartsheet(self, sheet, rel)
+            return orig_read(self, sheet, rel)
         except AttributeError as exc:
             if "'list' object has no attribute 'find'" not in str(exc):
                 raise
             sheet_path = rel.target
-            rels_path = get_rels_path(sheet_path)
-            rels = RelationshipList()
-            if rels_path in self.valid_files:
-                rels = get_dependents(self.archive, rels_path)
+            rels_path = mods["get_rels_path"](sheet_path)
+            rels = mods["get_dependents"](self.archive, rels_path) if rels_path in self.valid_files else mods["RelationshipList"]()
             with self.archive.open(sheet_path, "r") as src:
-                node = fromstring(src.read())
-            cs = Chartsheet.from_tree(node)
-            cs._parent = self.wb
+                node = mods["fromstring"](src.read())
+            cs = mods["Chartsheet"].from_tree(node)
+            setattr(cs, "_parent", self.wb)
             cs.title = sheet.name
-            self.wb._add_sheet(cs)
-            for drel in rels.find(SpreadsheetDrawing._rel_type):
-                charts, _ = find_images(self.archive, drel.target)
-                for c in charts:
-                    cs.add_chart(c)
+            getattr(self.wb, "_add_sheet")(cs)
+            rel_type = getattr(mods["SpreadsheetDrawing"], "_rel_type")
+            for drel in rels.find(rel_type):
+                charts, _ = mods["find_images"](self.archive, drel.target)
+                for chart_obj in charts:
+                    cs.add_chart(chart_obj)
+            return None
 
-    _safe_read_chartsheet._patched_chartsheet = True
+    _PATCHED_REFS["read_chartsheet"] = _safe_read_chartsheet
     xl_reader.ExcelReader.read_chartsheet = _safe_read_chartsheet
+
+
+def _patch_openpyxl_chartsheet() -> None:
+    """Apply openpyxl runtime compatibility patches (chartsheet bug, Worksheet.max_col, filename & save guards)."""
+    mods = _import_openpyxl_internals()
+    if mods is None:
+        return
+    _patch_worksheet_compat(mods["Worksheet"], mods["ReadOnlyWorksheet"])
+    _patch_load_workbook(mods["openpyxl"], mods["xl_reader"])
+    _patch_workbook_save(mods["Workbook"])
+    _patch_chartsheet_reader(mods["xl_reader"], mods)
 
 
 def _resolve_path_safe(raw: str) -> Path | None:
@@ -201,52 +331,42 @@ def _resolve_path_safe(raw: str) -> Path | None:
         return None
 
 
+def _prioritize_venv_paths(front: list[str]) -> list[str]:
+    if Path(sys.prefix).resolve() == Path(sys.base_prefix).resolve():
+        return front
+    prefixes = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(), Path(sys.exec_prefix).resolve()}
+    core: list[str] = []
+    extra: list[str] = []
+    for entry in front:
+        res = _resolve_path_safe(entry)
+        if res is not None and any(res == p or res.is_relative_to(p) for p in prefixes):
+            core.append(entry)
+        else:
+            extra.append(entry)
+    return [*core, *extra]
+
+
 def _configure_sys_path(cwd: Path, script_dir: Path | None = None) -> None:
     """Keep stdlib and venv site-packages ahead of skill/cwd/temp dirs to avoid shadowing circular imports."""
     demoted_paths: list[Path] = [_SCRIPTS_DIR_PATH]
     for candidate in (script_dir, cwd):
-        if candidate is not None:
-            resolved = candidate.resolve()
-            if resolved not in demoted_paths:
-                demoted_paths.append(resolved)
+        if candidate is not None and candidate.resolve() not in demoted_paths:
+            demoted_paths.append(candidate.resolve())
     demoted_set = set(demoted_paths)
 
     front: list[str] = []
-    seen_front: set[str] = set()
+    seen: set[str] = set()
     for entry in sys.path:
-        if entry in ("", "."):
+        if entry in ("", ".") or entry in seen:
             continue
         res = _resolve_path_safe(entry)
         if res is not None and res in demoted_set:
             continue
-        if entry not in seen_front:
-            seen_front.add(entry)
-            front.append(entry)
+        seen.add(entry)
+        front.append(entry)
 
-    if Path(sys.prefix).resolve() != Path(sys.base_prefix).resolve():
-        prefixes = {
-            Path(sys.prefix).resolve(),
-            Path(sys.base_prefix).resolve(),
-            Path(sys.exec_prefix).resolve(),
-        }
-        core: list[str] = []
-        extra: list[str] = []
-        for entry in front:
-            res = _resolve_path_safe(entry)
-            if res is not None and any(res == p or res.is_relative_to(p) for p in prefixes):
-                core.append(entry)
-            else:
-                extra.append(entry)
-        front = [*core, *extra]
-
-    tail: list[str] = []
-    seen_tail = set(seen_front)
-    for item in demoted_paths:
-        text = str(item)
-        if text not in seen_tail:
-            seen_tail.add(text)
-            tail.append(text)
-
+    front = _prioritize_venv_paths(front)
+    tail = [str(item) for item in demoted_paths if str(item) not in seen]
     sys.path[:] = [*front, *tail]
 
 
@@ -391,119 +511,109 @@ def _list_discovered_py_files(cwd: Path, limit: int = 10) -> list[str]:
     return sorted(rels, key=lambda r: (r.count("/"), r))[:limit]
 
 
+def _resolve_direct_or_builtin(script_arg: str, raw: str, rel: Path, cwd: Path, builtins_map: dict[str, Path]) -> Path | None:
+    direct_resolved: Path | None = None
+    try:
+        cand = Path(raw).resolve() if raw.startswith("/") else (cwd / rel).resolve()
+        if cand.is_file():
+            direct_resolved = cand
+    except OSError:
+        direct_resolved = None
+
+    if direct_resolved is not None and direct_resolved.parent == _SCRIPTS_DIR_PATH and direct_resolved.name in builtins_map:
+        return builtins_map[direct_resolved.name]
+    if direct_resolved is not None and not rel.is_absolute() and direct_resolved.is_relative_to(cwd):
+        return direct_resolved
+
+    raw_parts = Path(raw.lstrip("/")).parts if raw.startswith("/") else rel.parts
+    if _has_skill_path_marker(raw, raw_parts):
+        if rel.name in builtins_map:
+            return builtins_map[rel.name]
+        if any(p in (".skills", "<skill-root>", "ym-deposit-reportanalysis", "...") for p in raw_parts[:-1]):
+            raise ValueError(
+                f"Built-in skill script not found: {script_arg!r}; "
+                f"available built-in scripts under <skill-root>/scripts/: {sorted(builtins_map)}"
+            )
+    return None
+
+
+def _probe_cwd_script(script_arg: str, target_name: str, cwd: Path) -> Path | None:
+    if not target_name or target_name in (".", ".."):
+        return None
+    matches: list[Path] = []
+    seen: set[Path] = set()
+    for folder in _iter_cwd_temp_dirs(cwd):
+        cand = (folder / target_name).resolve()
+        if cand.is_relative_to(cwd) and cand.is_file() and cand not in seen:
+            seen.add(cand)
+            matches.append(cand)
+    if not matches:
+        matches = _walk_cwd_for_script(cwd, target_name)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        rels = [m.relative_to(cwd).as_posix() for m in matches]
+        raise ValueError(f"Ambiguous script path {script_arg!r}; found multiple matches in task directory: {rels}")
+    return None
+
+
+def _collect_temp_matches(temp_roots: list[Path], raw_parts: tuple[str, ...], target_name: str) -> list[Path]:
+    temp_sub = next(
+        (Path(*raw_parts[i + 1 :]) for i, p in enumerate(raw_parts) if p in ("tmp", ".tmp", "temp") and i < len(raw_parts) - 1),
+        None,
+    )
+    matches: list[Path] = []
+    seen: set[Path] = set()
+    for tr in temp_roots:
+        for probe in ([tr / temp_sub] if temp_sub is not None else []) + [tr / target_name]:
+            cand = probe.resolve()
+            if cand.is_relative_to(tr) and cand.is_file() and cand not in seen:
+                seen.add(cand)
+                matches.append(cand)
+    return matches
+
+
+def _probe_temp_script(script_arg: str, raw: str, rel: Path, cwd: Path) -> Path | None:
+    temp_roots = _collect_temp_roots()
+    abs_cand = _resolve_abs_for_guard(raw) if raw.startswith("/") else None
+    if raw.startswith("/"):
+        for sub in _candidate_subpaths_for_cwd(raw):
+            if ".." not in sub.parts:
+                cand = (cwd / sub).resolve()
+                if cand.is_relative_to(cwd) and cand.is_file():
+                    return cand
+        if abs_cand is not None and any(abs_cand.is_relative_to(tr) for tr in temp_roots) and abs_cand.is_file():
+            return abs_cand
+
+    allow_probe = (not raw.startswith("/")) or raw.startswith(("/tmp/", "/var/tmp/")) or (
+        abs_cand is not None and any(abs_cand.is_relative_to(tr) for tr in temp_roots)
+    )
+    target_name = rel.name
+    if not allow_probe or not target_name or target_name in (".", ".."):
+        return None
+    raw_parts = Path(raw.lstrip("/")).parts if raw.startswith("/") else rel.parts
+    matches = _collect_temp_matches(temp_roots, raw_parts, target_name)
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous temp script {script_arg!r}; found multiple matches: {[str(m) for m in matches]}")
+    return None
+
+
 def _discover_script_path(script_arg: str, cwd: Path) -> Path:
     """Resolve built-in skill scripts under scripts/ and locate model-generated scripts across cwd/temp."""
     rel = reject_windows_or_parent_path(script_arg, "script")
     raw = script_arg.strip()
     builtins_map = _builtin_scripts_map()
     target_name = rel.name
-    raw_parts = Path(raw.lstrip("/")).parts if raw.startswith("/") else rel.parts
 
-    # Tier 0a: symlinked/direct path that literally resolves to a built-in skill script in scripts/
-    direct_resolved: Path | None = None
-    if not rel.is_absolute():
-        try:
-            cand = (cwd / rel).resolve()
-            if cand.is_file():
-                direct_resolved = cand
-        except OSError:
-            direct_resolved = None
-    elif raw.startswith("/"):
-        try:
-            cand = Path(raw).resolve()
-            if cand.is_file():
-                direct_resolved = cand
-        except OSError:
-            direct_resolved = None
-
-    if (
-        direct_resolved is not None
-        and direct_resolved.parent == _SCRIPTS_DIR_PATH
-        and direct_resolved.name in builtins_map
-    ):
-        return builtins_map[direct_resolved.name]
-
-    # Tier 1: explicit relative path strictly inside cwd (user-written file takes precedence for workspace paths)
-    if direct_resolved is not None and not rel.is_absolute() and direct_resolved.is_relative_to(cwd):
-        return direct_resolved
-
-    # Tier 0b: explicit skill-root / .skills / <skill-root> path pointing to a built-in script
-    if _has_skill_path_marker(raw, raw_parts):
-        if target_name in builtins_map:
-            return builtins_map[target_name]
-        if any(p in (".skills", "<skill-root>", "ym-deposit-reportanalysis", "...") for p in raw_parts[:-1]):
-            raise ValueError(
-                f"Built-in skill script not found: {script_arg!r}; "
-                f"available built-in scripts under <skill-root>/scripts/: {sorted(builtins_map)}"
-            )
-
-    temp_roots = _collect_temp_roots()
-    abs_cand: Path | None = None
-
-    # Tier 2: virtual leading '/' mapped into cwd (e.g. /tmp/foo.py -> ./tmp/foo.py)
-    if raw.startswith("/"):
-        for sub in _candidate_subpaths_for_cwd(raw):
-            if ".." in sub.parts:
-                continue
-            cand = (cwd / sub).resolve()
-            if cand.is_relative_to(cwd) and cand.is_file():
-                return cand
-        # Exact path in OS/env temp roots (before basename scanning in cwd)
-        try:
-            abs_cand = Path(raw).resolve()
-        except OSError:
-            abs_cand = None
-        if abs_cand is not None and any(abs_cand.is_relative_to(tr) for tr in temp_roots) and abs_cand.is_file():
-            return abs_cand
-
-    # Tier 3: probe cwd root, local temp subdirectories, and bounded workspace tree by filename
-    if target_name and target_name not in (".", ".."):
-        cwd_matches: list[Path] = []
-        seen_cwd: set[Path] = set()
-        for folder in _iter_cwd_temp_dirs(cwd):
-            cand = (folder / target_name).resolve()
-            if cand.is_relative_to(cwd) and cand.is_file() and cand not in seen_cwd:
-                seen_cwd.add(cand)
-                cwd_matches.append(cand)
-        if not cwd_matches:
-            cwd_matches = _walk_cwd_for_script(cwd, target_name)
-        if len(cwd_matches) == 1:
-            return cwd_matches[0]
-        if len(cwd_matches) > 1:
-            rels = [m.relative_to(cwd).as_posix() for m in cwd_matches]
-            raise ValueError(
-                f"Ambiguous script path {script_arg!r}; found multiple matches in task directory: {rels}"
-            )
-
-    # Tier 4: probe OS / environment temp directories by subpath or filename
-    allow_temp_name_probe = (
-        (not raw.startswith("/"))
-        or raw.startswith(("/tmp/", "/var/tmp/"))
-        or (abs_cand is not None and any(abs_cand.is_relative_to(tr) for tr in temp_roots))
+    found = (
+        _resolve_direct_or_builtin(script_arg, raw, rel, cwd, builtins_map)
+        or _probe_cwd_script(script_arg, target_name, cwd)
+        or _probe_temp_script(script_arg, raw, rel, cwd)
     )
-    if allow_temp_name_probe and target_name and target_name not in (".", ".."):
-        temp_sub = None
-        for idx, part in enumerate(raw_parts):
-            if part in ("tmp", ".tmp", "temp") and idx < len(raw_parts) - 1:
-                temp_sub = Path(*raw_parts[idx + 1 :])
-                break
-        temp_matches: list[Path] = []
-        seen_temp: set[Path] = set()
-        for tr in temp_roots:
-            probes = ([tr / temp_sub] if temp_sub is not None else []) + [tr / target_name]
-            for probe in probes:
-                cand = probe.resolve()
-                if cand.is_relative_to(tr) and cand.is_file() and cand not in seen_temp:
-                    seen_temp.add(cand)
-                    temp_matches.append(cand)
-        if len(temp_matches) == 1:
-            return temp_matches[0]
-        if len(temp_matches) > 1:
-            raise ValueError(
-                f"Ambiguous temp script {script_arg!r}; found multiple matches: {[str(m) for m in temp_matches]}"
-            )
-
-    # Tier 5: bare built-in skill script name (e.g. `inspect_xlsx.py` or `scripts/inspect_xlsx.py`)
+    if found is not None:
+        return found
     if not raw.startswith("/") and target_name in builtins_map and (len(rel.parts) == 1 or rel.parts[0] == "scripts"):
         return builtins_map[target_name]
 
@@ -515,13 +625,9 @@ def _discover_script_path(script_arg: str, cwd: Path) -> Path:
             f"{host_hint}; do NOT use write_file with host/absolute paths—create temp scripts in execute via "
             "\"run_py.py - <<'PY' ... PY\" or \"mkdir -p ./tmp && cat <<'PY' > ./tmp/step.py\" and check with ls -la ./ ./tmp/"
         )
-    if raw.startswith("/"):
-        raise ValueError(
-            f"Script path must stay inside task directory or temp directory: {script_arg!r}{discovered_hint}{host_hint}; "
-            'place scripts under ./ or ./tmp/, or use run_py.py - <<\'PY\' ... PY'
-        )
+    prefix = "Script path must stay inside task directory or temp directory" if raw.startswith("/") else "Script file not found"
     raise ValueError(
-        f"Script file not found: {script_arg!r}{discovered_hint}{host_hint}; "
+        f"{prefix}: {script_arg!r}{discovered_hint}{host_hint}; "
         'check the real path with ls before calling, place scripts under ./ or ./tmp/, or use run_py.py - <<\'PY\' ... PY'
     )
 
@@ -586,10 +692,12 @@ class _CapturedStdout(io.StringIO):
 
     @property
     def encoding(self) -> str:
+        """Preserve original stdout encoding while buffering."""
         return self._orig_encoding
 
     @property
     def errors(self) -> str:
+        """Preserve original stdout error handler while buffering."""
         return self._orig_errors
 
 
@@ -638,7 +746,7 @@ def _exec_inline_source(code_str: str, filename_label: str, argv0: str, rest: li
 
     def _run() -> int:
         try:
-            exec(compiled, {"__name__": "__main__", "__file__": filename_label, "__package__": None})
+            exec(compiled, {"__name__": "__main__", "__file__": filename_label, "__package__": None})  # pylint: disable=exec-used
         except SystemExit as exc:
             return _handle_system_exit(exc)
         except ImportError as exc:
@@ -650,6 +758,7 @@ def _exec_inline_source(code_str: str, filename_label: str, argv0: str, rest: li
 
 
 def main(argv: list[str] | None = None) -> int:
+    """CLI entrypoint for sandboxed Python script, -c, or stdin execution."""
     args = list(sys.argv[1:] if argv is None else argv)
     if not args or args[0] in ("-h", "--help"):
         sys.stdout.write(
@@ -660,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
 
     cwd = Path.cwd().resolve()
     _configure_sys_path(cwd)
+    _snapshot_preexisting_excel_files(cwd)
     _patch_read_open()
     _patch_openpyxl_chartsheet()
 

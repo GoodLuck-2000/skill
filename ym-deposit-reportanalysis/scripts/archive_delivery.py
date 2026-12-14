@@ -22,7 +22,8 @@ from artifact_files import (
     _copy_main_to_archive,
     _paths_alias,
 )
-from output_location import resolve_output_location, read_router_config_from_environment
+from output_location import resolve_output_location
+from router_config import read_router_config_from_environment
 
 
 def validate_input_path(path: Path) -> Path:
@@ -156,7 +157,7 @@ def _archive_snapshot(path):
     path = validate_input_path(Path(path))
     if not hasattr(os, "O_NOFOLLOW"):
         raise RuntimeError("Safe archive hashing requires O_NOFOLLOW")
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW") | getattr(os, "O_NONBLOCK", 0))
     try:
         before = os.fstat(descriptor)
         if not stat.S_ISREG(before.st_mode):
@@ -212,6 +213,78 @@ def _error_code(exc):
     }.get(getattr(exc, "errno", None), "archive_copy_or_verification_failed")
 
 
+def _prepare_archive_request(outputs, protected_inputs, summary):
+    declared = list(outputs)
+    sources = [validate_delivery_output(path) for path in declared]
+    summary["requested_count"] = len(sources)
+    if not sources:
+        summary.update(archive_status="not_required", reason_code="no_final_deliverables")
+        return None
+    if len({path.name.casefold() for path in sources}) != len(sources):
+        raise ValueError("Deliverables must have distinct archive filenames")
+    task_dir = Path.cwd()
+    protected_list = [Path(item) for item in protected_inputs]
+    for source in sources:
+        validate_input_path(source)
+        if any(_paths_alias(source, item) for item in protected_list):
+            raise ValueError("Deliverable must not alias a protected input")
+    location = resolve_output_location(read_router_config_from_environment())
+    summary.update(used_fallback=location.used_fallback, fallback_reason=location.fallback_reason)
+    if location.used_fallback:
+        summary.update(reason_code="current_question_id_unavailable")
+        summary["warnings"].append("Current host questionId is unavailable or invalid; archive not performed")
+        summary["files"] = [
+            {
+                "output": source.as_posix(),
+                "archive_output": None,
+                "archive_status": "failed",
+                "reason_code": "current_question_id_unavailable",
+                "error_code": "current_question_id_unavailable",
+            }
+            for source in sources
+        ]
+        return None
+    for source in sources:
+        target = location.output_dir / source.name
+        _check_delivery_path(task_dir, target)
+        if any(_paths_alias(target, item) for item in protected_list + sources):
+            raise ValueError("Archive target aliases an input or deliverable")
+    return task_dir, sources, protected_list, location
+
+
+def _archive_single_file(task_dir, source, location, protected, summary):
+    target = location.output_dir / source.name
+    item = {"output": source.as_posix(), "archive_output": target.as_posix(), "archive_status": "failed"}
+    summary["files"].append(item)
+    try:
+        _check_current_location(location)
+        expected = _archive_snapshot(source)
+        if os.path.lexists(target):
+            _verify_pair(source, target, expected)
+            action = "already_archived"
+        else:
+            try:
+                _copy_main_to_archive(task_dir, source, location, protected)
+                action = "copied"
+            except ArchiveConflictError:
+                # A concurrent publisher won. Verify rather than overwrite.
+                action = "already_archived"
+            _verify_pair(source, target, expected)
+        _check_current_location(location)
+        item.update(
+            archive_status=action,
+            archive_verified=True,
+            reason_code="copy_verified" if action == "copied" else "existing_copy_verified",
+            bytes=expected[0],
+            sha256=expected[1],
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        item.update(error=str(exc), error_code=_error_code(exc), reason_code=_error_code(exc))
+        if getattr(exc, "temporary_residuals", None):
+            summary.setdefault("temporary_residuals", []).extend(exc.temporary_residuals)
+        summary["warnings"].append(f"{source}: {exc}")
+
+
 def archive_delivery(outputs, protected_inputs=()) -> dict:
     """Archive an explicit final list under this call's current host questionId.
 
@@ -230,88 +303,29 @@ def archive_delivery(outputs, protected_inputs=()) -> dict:
     }
     declared = list(outputs)
     try:
-        sources = [validate_delivery_output(path) for path in declared]
-        summary["requested_count"] = len(sources)
-        if not sources:
-            summary.update(archive_status="not_required", reason_code="no_final_deliverables")
-            return _archive_summary(summary)
-        if len({path.name.casefold() for path in sources}) != len(sources):
-            raise ValueError("Deliverables must have distinct archive filenames")
-        task_dir = Path.cwd()
-        protected_inputs = [Path(item) for item in protected_inputs]
-        for source in sources:
-            validate_input_path(source)
-            if any(_paths_alias(source, item) for item in protected_inputs):
-                raise ValueError("Deliverable must not alias a protected input")
-        location = resolve_output_location(read_router_config_from_environment())
-        summary.update(used_fallback=location.used_fallback, fallback_reason=location.fallback_reason)
-        if location.used_fallback:
-            summary.update(reason_code="current_question_id_unavailable")
-            summary["warnings"].append("Current host questionId is unavailable or invalid; archive not performed")
-            summary["files"] = [
-                dict(
-                    output=source.as_posix(),
-                    archive_output=None,
-                    archive_status="failed",
-                    reason_code="current_question_id_unavailable",
-                    error_code="current_question_id_unavailable",
-                )
-                for source in sources
-            ]
-            return _archive_summary(summary)
-        # Validate the complete declared set before any copy or directory creation.
-        for source in sources:
-            target = location.output_dir / source.name
-            _check_delivery_path(task_dir, target)
-            if any(_paths_alias(target, item) for item in protected_inputs + sources):
-                raise ValueError("Archive target aliases an input or deliverable")
+        prepared = _prepare_archive_request(declared, protected_inputs, summary)
     except (OSError, ValueError, TypeError, RuntimeError) as exc:
         summary.update(reason_code="archive_request_invalid", requested_count=len(declared), warnings=[str(exc)])
         summary["files"] = [
-            dict(
-                output=str(path),
-                archive_output=None,
-                archive_status="failed",
-                reason_code="archive_request_invalid",
-                error_code="archive_request_invalid",
-                error=str(exc),
-            )
+            {
+                "output": str(path),
+                "archive_output": None,
+                "archive_status": "failed",
+                "reason_code": "archive_request_invalid",
+                "error_code": "archive_request_invalid",
+                "error": str(exc),
+            }
             for path in declared
         ]
         return _archive_summary(summary)
 
+    if prepared is None:
+        return _archive_summary(summary)
+
+    task_dir, sources, protected_list, location = prepared
     for source in sources:
-        target = location.output_dir / source.name
-        item = dict(output=source.as_posix(), archive_output=target.as_posix(), archive_status="failed")
-        summary["files"].append(item)
-        try:
-            _check_current_location(location)
-            expected = _archive_snapshot(source)
-            if os.path.lexists(target):
-                _verify_pair(source, target, expected)
-                action = "already_archived"
-            else:
-                protected = protected_inputs + [path for path in sources if path != source]
-                try:
-                    _copy_main_to_archive(task_dir, source, location, source.name, source, protected)
-                    action = "copied"
-                except ArchiveConflictError:
-                    # A concurrent publisher won. Verify rather than overwrite.
-                    action = "already_archived"
-                _verify_pair(source, target, expected)
-            _check_current_location(location)
-            item.update(
-                archive_status=action,
-                archive_verified=True,
-                reason_code="copy_verified" if action == "copied" else "existing_copy_verified",
-                bytes=expected[0],
-                sha256=expected[1],
-            )
-        except (OSError, ValueError, RuntimeError) as exc:
-            item.update(error=str(exc), error_code=_error_code(exc), reason_code=_error_code(exc))
-            if getattr(exc, "temporary_residuals", None):
-                summary.setdefault("temporary_residuals", []).extend(exc.temporary_residuals)
-            summary["warnings"].append(f"{source}: {exc}")
+        protected = protected_list + [path for path in sources if path != source]
+        _archive_single_file(task_dir, source, location, protected, summary)
     successes = sum(item["archive_status"] in _SUCCESS_ITEMS for item in summary["files"])
     summary["archive_status"] = "success" if successes == len(sources) else "partial" if successes else "failed"
     return _archive_summary(summary)
@@ -392,6 +406,7 @@ def environment_check():
 
 
 def main(argv=None) -> int:
+    """CLI entrypoint for explicit deliverable archival."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("outputs", nargs="*", help="explicit completed delivery files only")
     parser.add_argument("--protect-input", type=Path, action="append", default=[])

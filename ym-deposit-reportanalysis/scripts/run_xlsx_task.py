@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from dataclasses import dataclass
 try:
     import fcntl
 except ImportError:
@@ -17,22 +18,13 @@ import sys
 import tempfile
 
 if __package__ in (None, ""):
-    _scripts_dir = str(Path(__file__).resolve().parent)
-    if _scripts_dir not in sys.path:
-        sys.path.insert(0, _scripts_dir)
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
 
+# pylint: disable=wrong-import-position
 from _bootstrap import DependencyError, bootstrap
-
-bootstrap()
-
-from archive_delivery import (
-    archive_delivery,
-    choose_delivery_output,
-    validate_delivery_output,
-    validate_input_path,
-    validate_output_path,
-)
-from artifact_files import _paths_alias
+from archive_delivery import archive_delivery, choose_delivery_output, validate_input_path
 from cleanup_task import (
     TaskFiles,
     _unique_object,
@@ -43,6 +35,7 @@ from cleanup_task import (
 )
 from controlled_cleanup import finalize_failed_cleanup
 from office.runtime import check_runtime
+from output_location import resolve_output_location
 from xlsx_delivery import (
     convert_spreadsheet_delivery,
     create_workbook_delivery,
@@ -50,8 +43,24 @@ from xlsx_delivery import (
     edit_workbook_delivery,
 )
 from xlsx_outcome import failure
+# pylint: enable=wrong-import-position
+
+bootstrap()
 
 MAX_TASK_BYTES = 2 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class _DeliverOptions:
+    """Bundled options for _deliver_task."""
+
+    protected_inputs: list[str]
+    source_path: str | None
+    manifest: str | None
+    remove_staged: bool
+    recalc: bool
+    recalc_timeout: int
+    allow_inherited_errors: bool
 
 
 def _runner_environment() -> None:
@@ -151,7 +160,6 @@ def question_id_configuration(question_id: str | None):
     if question_id is None:
         yield
         return
-    from output_location import resolve_output_location
 
     raw = json.dumps({"commonParam": [{"name": "questionId", "value": question_id}]})
     selected = resolve_output_location(raw)
@@ -173,7 +181,8 @@ def question_id_configuration(question_id: str | None):
 
 def _write_exclusive_file(task: TaskFiles, path: str, content: bytes) -> None:
     with task.parent(path) as (parent, leaf):
-        descriptor = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        no_follow = getattr(os, "O_NOFOLLOW")
+        descriptor = os.open(leaf, os.O_WRONLY | os.O_CREAT | os.O_EXCL | no_follow, 0o600, dir_fd=parent)
         with os.fdopen(descriptor, "wb") as handle:
             handle.write(content)
             handle.flush()
@@ -191,7 +200,7 @@ def _finalize_manifest_cleanup(manifest: str, payload: dict, output_name: str, t
             archive_status=payload["archive_status"],
         )
         report = cleanup_task(manifest)
-        if not isinstance(report, dict) or type(report.get("cleanup_complete")) is not bool:
+        if not isinstance(report, dict) or not isinstance(report.get("cleanup_complete"), bool):
             raise ValueError("Cleanup did not return a valid completion report")
         report = retire_cleanup_manifest(manifest, report)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
@@ -237,6 +246,63 @@ def _cleanup_on_failure(manifest: str, result: dict) -> dict:
     return result
 
 
+def _prepare_task_manifest(
+    mode: str,
+    output_name: str,
+    protected_inputs: list[str],
+    spec: dict | None,
+) -> tuple[list[str], str, str, str, bytes]:
+    protected = [Path(p).as_posix() for p in protected_inputs]
+    for item in protected:
+        validate_input_path(Path(item))
+    chosen_output = choose_delivery_output(Path(output_name), protected_inputs=protected).as_posix()
+
+    prefix = f"xlsx-{mode}-" + secrets.token_hex(12)
+    manifest = prefix + ".cleanup.json"
+    spec_file = prefix + ".spec.json"
+    helper_files = [spec_file] if spec is not None else []
+    raw_spec = b""
+    if spec is not None:
+        raw_spec = (json.dumps(spec, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
+        if len(raw_spec) > MAX_TASK_BYTES:
+            raise ValueError("Task JSON specification exceeds 2 MiB")
+
+    plan_cleanup(manifest, files=helper_files, protected=protected, deliverables=[chosen_output])
+    return protected, chosen_output, manifest, spec_file, raw_spec
+
+
+def _execute_locked_operation(
+    environment: dict,
+    manifest_info: tuple[str, str, str, bytes],
+    spec_present: bool,
+    mode: str,
+    operation,
+) -> dict:
+    chosen_output, manifest, spec_file, raw_spec = manifest_info
+    try:
+        with TaskFiles() as task:
+            if spec_present:
+                _write_exclusive_file(task, spec_file, raw_spec)
+            fcntl.flock(task.root, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                if os.path.lexists(chosen_output):
+                    raise ValueError("Output appeared while acquiring task lock")
+                extra_protected = [spec_file] if spec_present else []
+                payload = operation(chosen_output, extra_protected)
+                payload["environment"] = environment
+                warnings = payload.get("warnings", []) + environment.get("warnings", [])
+                payload["warnings"] = list(dict.fromkeys(warnings))
+                return _finalize_manifest_cleanup(manifest, payload, chosen_output, task)
+            finally:
+                fcntl.flock(task.root, fcntl.LOCK_UN)
+    except DependencyError as exc:
+        err = failure("dependency_missing", exc, action="stop_and_report_environment")
+        return _cleanup_on_failure(manifest, err)
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        err = failure(f"{mode}_failed", exc, action="correct_request_and_start_new_task")
+        return _cleanup_on_failure(manifest, err)
+
+
 def _run_locked_task(
     *,
     mode: str,
@@ -251,58 +317,19 @@ def _run_locked_task(
     for warning in environment.get("warnings", []):
         print(warning, file=sys.stderr)
 
-    protected = [Path(p).as_posix() for p in protected_inputs]
-    for item in protected:
-        validate_input_path(Path(item))
-    chosen_output = choose_delivery_output(Path(output_name), protected_inputs=protected).as_posix()
-
-    prefix = f"xlsx-{mode}-" + secrets.token_hex(12)
-    manifest = prefix + ".cleanup.json"
-    spec_file = prefix + ".spec.json"
-    helper_files = [spec_file] if spec is not None else []
-    if spec is not None:
-        raw_spec = (json.dumps(spec, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
-        if len(raw_spec) > MAX_TASK_BYTES:
-            raise ValueError("Task JSON specification exceeds 2 MiB")
-    else:
-        raw_spec = b""
-
-    plan_cleanup(manifest, files=helper_files, protected=protected, deliverables=[chosen_output])
-    try:
-        with TaskFiles() as task:
-            if spec is not None:
-                _write_exclusive_file(task, spec_file, raw_spec)
-            fcntl.flock(task.root, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            try:
-                if os.path.lexists(chosen_output):
-                    raise ValueError("Output appeared while acquiring task lock")
-                extra_protected = [spec_file] if spec is not None else []
-                payload = operation(chosen_output, extra_protected)
-                payload["environment"] = environment
-                payload["warnings"] = list(dict.fromkeys(payload.get("warnings", []) + environment.get("warnings", [])))
-                return _finalize_manifest_cleanup(manifest, payload, chosen_output, task)
-            finally:
-                fcntl.flock(task.root, fcntl.LOCK_UN)
-    except DependencyError as exc:
-        err = failure("dependency_missing", exc, action="stop_and_report_environment")
-        return _cleanup_on_failure(manifest, err)
-    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-        err = failure(f"{mode}_failed", exc, action="correct_request_and_start_new_task")
-        return _cleanup_on_failure(manifest, err)
+    _, chosen_output, manifest, spec_file, raw_spec = _prepare_task_manifest(
+        mode, output_name, protected_inputs, spec
+    )
+    return _execute_locked_operation(
+        environment,
+        (chosen_output, manifest, spec_file, raw_spec),
+        spec is not None,
+        mode,
+        operation,
+    )
 
 
-def _deliver_task(
-    staged_or_output: str,
-    final_output: str | None,
-    *,
-    protected_inputs: list[str],
-    source_path: str | None,
-    manifest: str | None,
-    remove_staged: bool,
-    recalc: bool,
-    recalc_timeout: int,
-    allow_inherited_errors: bool,
-) -> dict:
+def _deliver_task(staged_or_output: str, final_output: str | None, options: _DeliverOptions) -> dict:
     environment = task_environment()
     if environment["status"] != "ready":
         return _environment_failure(environment)
@@ -315,39 +342,38 @@ def _deliver_task(
             payload = deliver_workbook(
                 staged_or_output,
                 final_output,
-                protected_inputs=protected_inputs,
-                source_path=source_path,
-                recalc=recalc,
-                recalc_timeout=recalc_timeout,
-                auto_version=(final_output is not None and not manifest),
-                allow_inherited_errors=allow_inherited_errors,
-                remove_staged=remove_staged,
+                protected_inputs=options.protected_inputs,
+                source_path=options.source_path,
+                recalc=options.recalc,
+                recalc_timeout=options.recalc_timeout,
+                auto_version=(final_output is not None and not options.manifest),
+                allow_inherited_errors=options.allow_inherited_errors,
+                remove_staged=options.remove_staged,
             )
             payload["environment"] = environment
             payload["warnings"] = list(dict.fromkeys(payload.get("warnings", []) + environment.get("warnings", [])))
-            if manifest:
-                payload = _finalize_manifest_cleanup(manifest, payload, payload["output"], task)
-            else:
-                payload["task_manifest"] = None
-                payload["task_status"] = "completed"
-                payload["cleanup"] = {
-                    "status": "not_required" if not remove_staged else "cleaned",
-                    "cleanup_complete": True,
-                    "manifest_removed": True,
-                    "deliverables_unchanged": True,
-                }
+            if options.manifest:
+                return _finalize_manifest_cleanup(options.manifest, payload, payload["output"], task)
+            payload["task_manifest"] = None
+            payload["task_status"] = "completed"
+            payload["cleanup"] = {
+                "status": "not_required" if not options.remove_staged else "cleaned",
+                "cleanup_complete": True,
+                "manifest_removed": True,
+                "deliverables_unchanged": True,
+            }
             return payload
         except DependencyError as exc:
             fcntl.flock(task.root, fcntl.LOCK_UN)
             err = failure("dependency_missing", exc, action="stop_and_report_environment")
-            if manifest:
-                return _cleanup_on_failure(manifest, err)
+            if options.manifest:
+                return _cleanup_on_failure(options.manifest, err)
             raise
         except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
             fcntl.flock(task.root, fcntl.LOCK_UN)
             err = failure("deliver_failed", exc, action="correct_request_and_start_new_task")
-            if manifest:
-                return _cleanup_on_failure(manifest, err)
+            if options.manifest:
+                return _cleanup_on_failure(options.manifest, err)
             raise
         finally:
             try:
@@ -421,140 +447,132 @@ def _read_stdin_json() -> dict:
     return json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_object)
 
 
-def main(argv=None) -> int:
+def _add_common_task_flags(subparser: argparse.ArgumentParser, *, with_recalc: bool = True) -> None:
+    subparser.add_argument("--question-id", help="explicit trusted task ID when router environment is unavailable")
+    subparser.add_argument("--compact-receipt", action="store_true")
+    if with_recalc:
+        subparser.add_argument("--protect-input", action="append", default=[])
+        subparser.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
+        subparser.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
+        subparser.set_defaults(recalc=False)
+        subparser.add_argument("--timeout", type=int, default=30)
+
+
+def _build_task_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-
     commands.add_parser("check", help="verify Python/Expat/openpyxl runtime, locks, and task-root writability")
 
     create_p = commands.add_parser("create", help="create a spreadsheet from stdin JSON spec, statically verify, archive, and clean")
     create_p.add_argument("output")
-    create_p.add_argument("--protect-input", action="append", default=[])
-    create_p.add_argument("--question-id", help="explicit trusted task ID when router environment is unavailable")
-    create_p.add_argument("--compact-receipt", action="store_true")
-    create_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
-    create_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
-    create_p.set_defaults(recalc=False)
-    create_p.add_argument("--timeout", type=int, default=30)
+    _add_common_task_flags(create_p)
 
     edit_p = commands.add_parser("edit", help="edit an existing spreadsheet from stdin JSON spec, protect input, statically verify, and archive")
     edit_p.add_argument("source")
     edit_p.add_argument("output")
-    edit_p.add_argument("--protect-input", action="append", default=[])
-    edit_p.add_argument("--question-id")
-    edit_p.add_argument("--compact-receipt", action="store_true")
-    edit_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
-    edit_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
-    edit_p.set_defaults(recalc=False)
-    edit_p.add_argument("--timeout", type=int, default=30)
     edit_p.add_argument("--allow-inherited-errors", action="store_true")
     edit_p.add_argument("--allow-drop-shapes", action="store_true")
+    _add_common_task_flags(edit_p)
 
     convert_p = commands.add_parser("convert", help="convert between .csv/.tsv and .xlsx/.xltx, verify, and archive")
     convert_p.add_argument("source")
     convert_p.add_argument("output")
-    convert_p.add_argument("--protect-input", action="append", default=[])
     convert_p.add_argument("--encoding")
-    convert_p.add_argument("--question-id")
-    convert_p.add_argument("--compact-receipt", action="store_true")
-    convert_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
-    convert_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
-    convert_p.set_defaults(recalc=False)
-    convert_p.add_argument("--timeout", type=int, default=30)
+    _add_common_task_flags(convert_p)
 
     deliver_p = commands.add_parser("deliver", help="statically verify, publish, and archive an already-generated spreadsheet")
     deliver_p.add_argument("staged_or_output")
     deliver_p.add_argument("final_output", nargs="?")
-    deliver_p.add_argument("--protect-input", action="append", default=[])
     deliver_p.add_argument("--source", help="original source file when delivering an edited workbook")
     deliver_p.add_argument("--manifest", help="optional cleanup_task.py manifest to seal and clean after delivery")
     deliver_p.add_argument("--remove-staged", action="store_true", help="remove staged_or_output after publishing final_output")
-    deliver_p.add_argument("--question-id")
-    deliver_p.add_argument("--compact-receipt", action="store_true")
-    deliver_p.add_argument("--recalc", dest="recalc", action="store_true", help="enable LibreOffice recalculation")
-    deliver_p.add_argument("--no-recalc", dest="recalc", action="store_false", help="skip LibreOffice recalculation (default)")
-    deliver_p.set_defaults(recalc=False)
-    deliver_p.add_argument("--timeout", type=int, default=30)
     deliver_p.add_argument("--allow-inherited-errors", action="store_true")
+    _add_common_task_flags(deliver_p)
 
     resume_p = commands.add_parser("resume", help="resume archiving and cleanup for an existing manifest")
     resume_p.add_argument("manifest")
-    resume_p.add_argument("--question-id")
-    resume_p.add_argument("--compact-receipt", action="store_true")
+    _add_common_task_flags(resume_p, with_recalc=False)
+    return parser
 
-    args = parser.parse_args(argv)
+
+def _dispatch_task_command(args: argparse.Namespace) -> dict:
+    if args.command == "create":
+        spec = _read_stdin_json()
+        return _run_locked_task(
+            mode="create",
+            output_name=args.output,
+            protected_inputs=args.protect_input,
+            spec=spec,
+            operation=lambda out, extra_prot: create_workbook_delivery(
+                spec,
+                out,
+                protected_inputs=[*args.protect_input, *extra_prot],
+                recalc=args.recalc,
+                recalc_timeout=args.timeout,
+                auto_version=False,
+            ),
+        )
+    if args.command == "edit":
+        spec = _read_stdin_json()
+        return _run_locked_task(
+            mode="edit",
+            output_name=args.output,
+            protected_inputs=[args.source, *args.protect_input],
+            spec=spec,
+            operation=lambda out, extra_prot: edit_workbook_delivery(
+                args.source,
+                out,
+                spec,
+                protected_inputs=[*args.protect_input, *extra_prot],
+                recalc=args.recalc,
+                recalc_timeout=args.timeout,
+                auto_version=False,
+                allow_inherited_errors=args.allow_inherited_errors,
+                allow_drop_shapes=args.allow_drop_shapes,
+            ),
+        )
+    if args.command == "convert":
+        return _run_locked_task(
+            mode="convert",
+            output_name=args.output,
+            protected_inputs=[args.source, *args.protect_input],
+            spec=None,
+            operation=lambda out, extra_prot: convert_spreadsheet_delivery(
+                args.source,
+                out,
+                protected_inputs=[*args.protect_input, *extra_prot],
+                encoding=args.encoding,
+                recalc=args.recalc,
+                recalc_timeout=args.timeout,
+                auto_version=False,
+            ),
+        )
+    if args.command == "deliver":
+        return _deliver_task(
+            args.staged_or_output,
+            args.final_output,
+            _DeliverOptions(
+                protected_inputs=args.protect_input,
+                source_path=args.source,
+                manifest=args.manifest,
+                remove_staged=args.remove_staged,
+                recalc=args.recalc,
+                recalc_timeout=args.timeout,
+                allow_inherited_errors=args.allow_inherited_errors,
+            ),
+        )
+    return _resume_task(args.manifest)
+
+
+def main(argv=None) -> int:
+    """CLI entry point for unified XLSX task execution, delivery, archiving, and cleanup."""
+    args = _build_task_parser().parse_args(argv)
     try:
         if args.command == "check":
             return 0 if check_task_runtime() else 1
 
         with question_id_configuration(getattr(args, "question_id", None)):
-            if args.command == "create":
-                spec = _read_stdin_json()
-                result = _run_locked_task(
-                    mode="create",
-                    output_name=args.output,
-                    protected_inputs=args.protect_input,
-                    spec=spec,
-                    operation=lambda out, extra_prot: create_workbook_delivery(
-                        spec,
-                        out,
-                        protected_inputs=[*args.protect_input, *extra_prot],
-                        recalc=args.recalc,
-                        recalc_timeout=args.timeout,
-                        auto_version=False,
-                    ),
-                )
-            elif args.command == "edit":
-                spec = _read_stdin_json()
-                protected = [args.source, *args.protect_input]
-                result = _run_locked_task(
-                    mode="edit",
-                    output_name=args.output,
-                    protected_inputs=protected,
-                    spec=spec,
-                    operation=lambda out, extra_prot: edit_workbook_delivery(
-                        args.source,
-                        out,
-                        spec,
-                        protected_inputs=[*args.protect_input, *extra_prot],
-                        recalc=args.recalc,
-                        recalc_timeout=args.timeout,
-                        auto_version=False,
-                        allow_inherited_errors=args.allow_inherited_errors,
-                        allow_drop_shapes=args.allow_drop_shapes,
-                    ),
-                )
-            elif args.command == "convert":
-                protected = [args.source, *args.protect_input]
-                result = _run_locked_task(
-                    mode="convert",
-                    output_name=args.output,
-                    protected_inputs=protected,
-                    spec=None,
-                    operation=lambda out, extra_prot: convert_spreadsheet_delivery(
-                        args.source,
-                        out,
-                        protected_inputs=[*args.protect_input, *extra_prot],
-                        encoding=args.encoding,
-                        recalc=args.recalc,
-                        recalc_timeout=args.timeout,
-                        auto_version=False,
-                    ),
-                )
-            elif args.command == "deliver":
-                result = _deliver_task(
-                    args.staged_or_output,
-                    args.final_output,
-                    protected_inputs=args.protect_input,
-                    source_path=args.source,
-                    manifest=args.manifest,
-                    remove_staged=args.remove_staged,
-                    recalc=args.recalc,
-                    recalc_timeout=args.timeout,
-                    allow_inherited_errors=args.allow_inherited_errors,
-                )
-            else:
-                result = _resume_task(args.manifest)
+            result = _dispatch_task_command(args)
 
         visible = compact_success_receipt(result) if args.compact_receipt else result
         print(json.dumps(visible, ensure_ascii=True))

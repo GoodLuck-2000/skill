@@ -21,24 +21,23 @@ import zipfile
 from difflib import SequenceMatcher
 from pathlib import Path
 
+from xml.etree.ElementTree import ParseError as XmlParseError
+
 import defusedxml.ElementTree as ET
 from defusedxml.common import DefusedXmlException
 
 from helpers import rendered_text, safe_extract
 
 
-XML_ERRORS = (ET.ParseError, DefusedXmlException, LookupError, ValueError)
-
-
 class _WorkSpent(Exception):
-
-    pass
+    """Sentinel raised when SequenceMatcher work exceeds budget."""
 
 
 class _Matcher(SequenceMatcher):
+    """Bounded SequenceMatcher tracking work allowance across recursive slices."""
 
     def __init__(self, a, b, allowance):
-        self.allowance = allowance  
+        self.allowance = allowance
         super().__init__(None, a, b, autojunk=False)
 
     def find_longest_match(self, alo=0, ahi=None, blo=0, bhi=None):
@@ -50,6 +49,7 @@ class _Matcher(SequenceMatcher):
 
 
 class RedliningValidator:
+    """Validate tracked changes between an original .docx and unpacked directory."""
 
     def __init__(self, unpacked_dir, original_docx, verbose=False):
         self.unpacked_dir = Path(unpacked_dir)
@@ -61,9 +61,29 @@ class RedliningValidator:
         }
 
     def repair(self) -> int:
+        """Return count of auto-repaired redlining issues (read-only validator: 0)."""
         return 0
 
+    def _compare_unpacked_parts(self, temp_path):
+        sides = (("original", temp_path), ("modified", self.unpacked_dir))
+        change_count, failures, differences = 0, [], []
+        for part in self._parts_to_compare(temp_path, self.unpacked_dir):
+            roots = []
+            for side, unpacked in sides:
+                try:
+                    roots.append(self._parse_part(unpacked / part))
+                except (XmlParseError, DefusedXmlException, LookupError, ValueError) as exc:  # pylint: disable=catching-non-exception
+                    failures.append(f"FAILED - Error parsing {part} of the {side} document: {exc}")
+            if len(roots) < len(sides):
+                continue
+            new_changes, original_text, modified_text = self._compare_part(roots[0], roots[1])
+            change_count += len(new_changes)
+            if modified_text != original_text:
+                differences.append((part, original_text, modified_text))
+        return change_count, failures, differences
+
     def validate(self):
+        """Compare tracked changes in modified document parts against original docx."""
         modified_file = self.unpacked_dir / "word" / "document.xml"
         if not modified_file.exists():
             print(f"FAILED - Modified document.xml not found at {modified_file}")
@@ -71,39 +91,18 @@ class RedliningValidator:
 
         with tempfile.TemporaryDirectory() as temp_dir:
             temp_path = Path(temp_dir)
-
             try:
                 with zipfile.ZipFile(self.original_docx, "r") as zip_ref:
                     safe_extract(zip_ref, temp_path)
-            except Exception as e:
-                print(f"FAILED - Error unpacking original docx: {e}")
+            except (OSError, zipfile.BadZipFile, ValueError, RuntimeError) as exc:
+                print(f"FAILED - Error unpacking original docx: {exc}")
                 return False
 
-            original_file = temp_path / "word" / "document.xml"
-            if not original_file.exists():
-                print(
-                    f"FAILED - Original document.xml not found in {self.original_docx}"
-                )
+            if not (temp_path / "word" / "document.xml").exists():
+                print(f"FAILED - Original document.xml not found in {self.original_docx}")
                 return False
 
-            sides = (("original", temp_path), ("modified", self.unpacked_dir))
-            change_count, failures, differences = 0, [], []
-            for part in self._parts_to_compare(temp_path, self.unpacked_dir):
-                roots = []
-                for side, unpacked in sides:
-                    try:
-                        roots.append(self._parse_part(unpacked / part))
-                    except XML_ERRORS as e:
-                        failures.append(
-                            f"FAILED - Error parsing {part} of the {side} document: {e}"
-                        )
-                if len(roots) < len(sides):
-                    continue  
-                new_changes, original_text, modified_text = self._compare_part(*roots)
-                change_count += len(new_changes)
-                if modified_text != original_text:
-                    differences.append((part, original_text, modified_text))
-
+            change_count, failures, differences = self._compare_unpacked_parts(temp_path)
             if differences:
                 failures.append(self._generate_detailed_diff(differences))
             if failures:
@@ -111,10 +110,7 @@ class RedliningValidator:
                 return False
 
             if self.verbose:
-                print(
-                    f"PASSED - All {change_count} change(s) against the original "
-                    "are properly tracked"
-                )
+                print(f"PASSED - All {change_count} change(s) against the original are properly tracked")
             return True
 
     OTHER_PARTS = (
@@ -179,10 +175,7 @@ class RedliningValidator:
         text = "".join(self._rendered_text(node) for node in self._text_elements(elem))
         return (elem.tag, elem.get(f"{{{w}}}author"), elem.get(f"{{{w}}}date"), text)
 
-    def _new_tracked_changes(self, original_root, modified_root):
-        original = self._tracked_change_elements(original_root)
-        modified = self._tracked_change_elements(modified_root)
-
+    def _match_leftover_changes(self, original, modified):
         pool = {}
         for elem in original:
             pool.setdefault(self._tracked_change_key(elem), []).append(elem)
@@ -194,27 +187,28 @@ class RedliningValidator:
                 matched.add(bucket.pop())
             else:
                 leftover.append(elem)
+        return matched, leftover
 
-        def group(elem):
-            return self._tracked_change_key(elem)[:3]
+    def _group_tracked_changes(self, elems) -> dict:
+        grouped: dict = {}
+        for elem in elems:
+            grouped.setdefault(self._tracked_change_key(elem)[:3], []).append(elem)
+        return grouped
 
-        def text_of(elems):
-            return "".join(self._tracked_change_key(e)[3] for e in elems)
-
-        unmatched_original = {}
-        for elem in original:
-            if elem not in matched:
-                unmatched_original.setdefault(group(elem), []).append(elem)
-
-        by_group = {}
-        for elem in leftover:
-            by_group.setdefault(group(elem), []).append(elem)
+    def _new_tracked_changes(self, original_root, modified_root):
+        original = self._tracked_change_elements(original_root)
+        modified = self._tracked_change_elements(modified_root)
+        matched, leftover = self._match_leftover_changes(original, modified)
+        unmatched_original = self._group_tracked_changes(e for e in original if e not in matched)
+        by_group = self._group_tracked_changes(leftover)
 
         new = set()
         for key, elems in by_group.items():
-            rebuilt = text_of(elems)
-            if rebuilt and rebuilt == text_of(unmatched_original.get(key, [])):
-                continue  
+            rebuilt = "".join(self._tracked_change_key(e)[3] for e in elems)
+            if rebuilt and rebuilt == "".join(
+                self._tracked_change_key(e)[3] for e in unmatched_original.get(key, [])
+            ):
+                continue
             new.update(elems)
         return new
 
@@ -246,7 +240,7 @@ class RedliningValidator:
             body = part == "word/document.xml"
             heading = "Differences:" if body else f"Differences in {part}:"
             if error_parts[-1]:
-                error_parts.append("")  
+                error_parts.append("")
             word_diff = self._word_diff(original_text, modified_text)
             error_parts.extend([heading, "=" * len(heading), word_diff])
             if original_text.replace("\n", "") == modified_text.replace("\n", ""):
@@ -323,6 +317,25 @@ class RedliningValidator:
             ("equal", a[len(a) - tail :], b[len(b) - tail :]),
         ]
 
+    def _unwrap_deleted_nodes(self, root, targets, del_tag, move_from_tag):
+        w = self.namespaces["w"]
+        renamed = {
+            f"{{{w}}}delText": f"{{{w}}}t",
+            f"{{{w}}}delInstrText": f"{{{w}}}instrText",
+        }
+        for parent in root.iter():
+            to_process = [
+                (child, list(parent).index(child))
+                for child in parent
+                if child.tag in (del_tag, move_from_tag) and child in targets
+            ]
+            for del_elem, del_index in reversed(to_process):
+                for elem in del_elem.iter():
+                    elem.tag = renamed.get(elem.tag, elem.tag)
+                for child in reversed(list(del_elem)):
+                    parent.insert(del_index, child)
+                parent.remove(del_elem)
+
     def _remove_tracked_changes(self, root, targets):
         w = self.namespaces["w"]
         ins_tag = f"{{{w}}}ins"
@@ -333,31 +346,11 @@ class RedliningValidator:
         self._merge_split_paragraphs(root, targets)
 
         for parent in root.iter():
-            to_remove = []
-            for child in parent:
-                if child.tag in (ins_tag, move_to_tag) and child in targets:
-                    to_remove.append(child)
+            to_remove = [child for child in parent if child.tag in (ins_tag, move_to_tag) and child in targets]
             for elem in to_remove:
                 parent.remove(elem)
 
-        renamed = {
-            f"{{{w}}}delText": f"{{{w}}}t",
-            f"{{{w}}}delInstrText": f"{{{w}}}instrText",
-        }
-
-        for parent in root.iter():
-            to_process = []
-            for child in parent:
-                if child.tag in (del_tag, move_from_tag) and child in targets:
-                    to_process.append((child, list(parent).index(child)))
-
-            for del_elem, del_index in reversed(to_process):
-                for elem in del_elem.iter():
-                    elem.tag = renamed.get(elem.tag, elem.tag)
-
-                for child in reversed(list(del_elem)):
-                    parent.insert(del_index, child)
-                parent.remove(del_elem)
+        self._unwrap_deleted_nodes(root, targets, del_tag, move_from_tag)
 
         range_tags = (
             f"{{{w}}}moveFromRangeStart",
@@ -422,56 +415,65 @@ class RedliningValidator:
         "original directly to find the edit."
     )
 
+    def _page_field(self, instruction: str, field) -> str | None:
+        w = self.namespaces["w"]
+        words = instruction.split()
+        locked = field.get(f"{{{w}}}fldLock") in ("1", "true", "on")
+        if words and words[0].upper() in self.PAGE_FIELDS and not locked:
+            return words[0].upper()
+        return None
+
+    def _format_page_field(self, name: str, result: str) -> str:
+        return "{%s}" % name if self.PAGE_NUMBER.fullmatch(result) else result
+
+    @staticmethod
+    def _field_sink(fields: list, parts: list) -> list:
+        for *_, result in reversed(fields):
+            if result is not None:
+                return result
+        return parts
+
     def _paragraph_text(self, p_elem):
         w = self.namespaces["w"]
         t_tag, instr_tag = f"{{{w}}}t", f"{{{w}}}instrText"
         fld_char, fld_simple = f"{{{w}}}fldChar", f"{{{w}}}fldSimple"
-
-        def page_field(instruction, field):
-            words = instruction.split()
-            locked = field.get(f"{{{w}}}fldLock") in ("1", "true", "on")
-            if words and words[0].upper() in self.PAGE_FIELDS and not locked:
-                return words[0].upper()
-
-        def shown(name, result):
-            return "{%s}" % name if self.PAGE_NUMBER.fullmatch(result) else result
-
-        parts, fields = [], []
-        skipped = set()  
-
-        def sink():
-            for *_, result in reversed(fields):
-                if result is not None:
-                    return result
-            return parts
+        parts, fields, skipped = [], [], set()
 
         for elem in p_elem.iter():
             if elem.tag == fld_simple:
-                name = page_field(elem.get(f"{{{w}}}instr", ""), elem)
+                name = self._page_field(elem.get(f"{{{w}}}instr", ""), elem)
                 if name:
                     texts = [self._rendered_text(t) for t in elem.iter(t_tag)]
-                    sink().append(shown(name, "".join(texts).strip()))
+                    self._field_sink(fields, parts).append(
+                        self._format_page_field(name, "".join(texts).strip())
+                    )
                     skipped.update(elem.iter(t_tag))
             elif elem.tag == fld_char:
-                kind = elem.get(f"{{{w}}}fldCharType")
-                if kind == "begin":
-                    fields.append([elem, "", False, None])
-                elif kind == "separate" and fields and not fields[-1][2]:
-                    fields[-1][2] = True
-                    if page_field(fields[-1][1], fields[-1][0]):
-                        fields[-1][3] = []
-                elif kind == "end" and fields:
-                    begin, instruction, _, result = fields.pop()
-                    name = page_field(instruction, begin)
-                    if name:
-                        sink().append(shown(name, "".join(result or []).strip()))
+                self._handle_fld_char(elem, fields, parts)
             elif elem.tag == instr_tag and fields and not fields[-1][2]:
                 fields[-1][1] += elem.text or ""
             elif elem.tag == t_tag and elem not in skipped:
-                sink().append(self._rendered_text(elem))
+                self._field_sink(fields, parts).append(self._rendered_text(elem))
         for *_, result in fields:
             parts.extend(result or [])
         return "".join(parts)
+
+    def _handle_fld_char(self, elem, fields: list, parts: list) -> None:
+        w = self.namespaces["w"]
+        kind = elem.get(f"{{{w}}}fldCharType")
+        if kind == "begin":
+            fields.append([elem, "", False, None])
+        elif kind == "separate" and fields and not fields[-1][2]:
+            fields[-1][2] = True
+            if self._page_field(fields[-1][1], fields[-1][0]):
+                fields[-1][3] = []
+        elif kind == "end" and fields:
+            begin, instruction, _, result = fields.pop()
+            name = self._page_field(instruction, begin)
+            if name:
+                self._field_sink(fields, parts).append(
+                    self._format_page_field(name, "".join(result or []).strip())
+                )
 
 
 if __name__ == "__main__":

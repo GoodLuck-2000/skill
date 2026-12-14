@@ -56,6 +56,7 @@ FATAL_SLIDE_ERRORS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 
 def is_schema_verdict(error: str) -> bool:
+    """Return True when an XSD validation message identifies an element schema error."""
     return error.startswith("Element ")
 
 
@@ -73,6 +74,7 @@ def _shape_id(value: str | None) -> int | str | None:
 
 
 def stranded_animation_targets(root) -> list[str]:
+    """Find slide animation targets pointing to deleted or missing shape IDs."""
     timing = root.find(f"{_PML}timing")
     if timing is None:
         timing = root.find(f"{_MC}AlternateContent/{_MC}Choice/{_PML}timing")
@@ -91,6 +93,7 @@ def stranded_animation_targets(root) -> list[str]:
 
 
 def fatal_slide_errors(errors: set[str]) -> list[str]:
+    """Format human-readable explanations for fatal PPTX slide XSD validation errors."""
     out = []
     for error in sorted(errors):
         for pattern, meaning in FATAL_SLIDE_ERRORS:

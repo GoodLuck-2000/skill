@@ -56,41 +56,31 @@ class RouterConfigError(ValueError):
     """Stable reason code; caller decides its own fallback policy."""
 
 
-def get_common_parameter(router_config_str: str | None, parameter_name: str) -> object:
-    """Return one named common parameter; strip string edges, preserve JSON type.
+def _common_param_from_list(entries: list[object]) -> object:
+    common_values: list[object] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise RouterConfigError("invalid_router_config_entry")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name or "value" not in entry:
+            raise RouterConfigError("invalid_router_config_entry")
+        if name == "commonParam":
+            common_values.append(entry["value"])
+    if not common_values:
+        raise RouterConfigError("missing_common_param")
+    if len(common_values) != 1:
+        raise RouterConfigError("duplicate_common_param")
+    return common_values[0]
 
-    Existing question-id reason codes remain stable for output_location callers.
-    No path validation, environment mutation or filesystem access occurs here.
-    """
-    if not isinstance(parameter_name, str) or not parameter_name:
-        raise ValueError("parameter name must be a nonempty string")
-    if router_config_str is None:
-        raise RouterConfigError("missing_router_config")
-    if not isinstance(router_config_str, str):
-        raise RouterConfigError("invalid_router_config")
-    if router_config_str == "":
-        raise RouterConfigError("missing_router_config")
 
+def _extract_common_param(router_config_str: str) -> list[object]:
     try:
         router_config = _parse_json(router_config_str)
-    except (ValueError, RecursionError):
-        raise RouterConfigError("invalid_router_config_json")
+    except (ValueError, RecursionError) as exc:
+        raise RouterConfigError("invalid_router_config_json") from exc
 
     if isinstance(router_config, list):
-        common_values: list[object] = []
-        for entry in router_config:
-            if not isinstance(entry, dict):
-                raise RouterConfigError("invalid_router_config_entry")
-            name = entry.get("name")
-            if not isinstance(name, str) or not name or "value" not in entry:
-                raise RouterConfigError("invalid_router_config_entry")
-            if name == "commonParam":
-                common_values.append(entry["value"])
-        if not common_values:
-            raise RouterConfigError("missing_common_param")
-        if len(common_values) != 1:
-            raise RouterConfigError("duplicate_common_param")
-        common_param = common_values[0]
+        common_param = _common_param_from_list(router_config)
     elif isinstance(router_config, dict):
         # Preserve the previously documented direct-object configuration.
         if "commonParam" not in router_config:
@@ -102,11 +92,14 @@ def get_common_parameter(router_config_str: str | None, parameter_name: str) -> 
     if isinstance(common_param, str):
         try:
             common_param = _parse_json(common_param)
-        except (ValueError, RecursionError):
-            raise RouterConfigError("invalid_common_param_json")
+        except (ValueError, RecursionError) as exc:
+            raise RouterConfigError("invalid_common_param_json") from exc
     if not isinstance(common_param, list):
         raise RouterConfigError("invalid_common_param_shape")
+    return common_param
 
+
+def _extract_named_param(common_param: list[object], parameter_name: str) -> object:
     parameter_values: list[object] = []
     for entry in common_param:
         if not isinstance(entry, dict):
@@ -124,3 +117,20 @@ def get_common_parameter(router_config_str: str | None, parameter_name: str) -> 
 
     value = parameter_values[0]
     return value.strip() if isinstance(value, str) else value
+
+
+def get_common_parameter(router_config_str: str | None, parameter_name: str) -> object:
+    """Return one named common parameter; strip string edges, preserve JSON type.
+
+    Existing question-id reason codes remain stable for output_location callers.
+    No path validation, environment mutation or filesystem access occurs here.
+    """
+    if not isinstance(parameter_name, str) or not parameter_name:
+        raise ValueError("parameter name must be a nonempty string")
+    if router_config_str is None or router_config_str == "":
+        raise RouterConfigError("missing_router_config")
+    if not isinstance(router_config_str, str):
+        raise RouterConfigError("invalid_router_config")
+
+    common_param = _extract_common_param(router_config_str)
+    return _extract_named_param(common_param, parameter_name)

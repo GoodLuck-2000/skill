@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import re
 
-from router_config import RouterConfigError, get_common_parameter, read_router_config_from_environment
+from router_config import RouterConfigError, get_common_parameter
 
 
 _QUESTION_ID_PATTERN = re.compile(r"[A-Za-z0-9_-]{1,128}")
@@ -18,6 +18,8 @@ _WINDOWS_DEVICE_NAMES = frozenset(
 
 @dataclass(frozen=True)
 class OutputLocation:
+    """Resolved task-relative archive directory and fallback metadata."""
+
     output_dir: Path
     used_fallback: bool
     fallback_reason: str | None
@@ -28,22 +30,21 @@ def _fallback(reason: str) -> OutputLocation:
 
 
 def _normalize_question_id(value: object) -> str | None:
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, int):
-        if value < 0:
-            return None
+    normalized: str | None = None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         try:
-            value = str(value)
+            normalized = str(value)
         except ValueError:
-            return None
-    if not isinstance(value, str):
+            normalized = None
+    elif isinstance(value, str):
+        normalized = value
+    if (
+        normalized is None
+        or _QUESTION_ID_PATTERN.fullmatch(normalized) is None
+        or normalized.upper() in _WINDOWS_DEVICE_NAMES
+    ):
         return None
-    if _QUESTION_ID_PATTERN.fullmatch(value) is None:
-        return None
-    if value.upper() in _WINDOWS_DEVICE_NAMES:
-        return None
-    return value
+    return normalized
 
 
 def resolve_output_location(router_config_str: str | None) -> OutputLocation:

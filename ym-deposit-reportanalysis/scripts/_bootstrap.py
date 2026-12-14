@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 
 _UNAME_PATCHED = False
-_UNAME_RESULT = namedtuple(
+_UnameResult = namedtuple(
     "uname_result", ["sysname", "nodename", "release", "version", "machine"]
 )
 
@@ -32,17 +32,16 @@ def require_package(import_name: str, *, package_name: str | None = None):
 
 
 def _sandbox_uname():
-    return _UNAME_RESULT("Linux", "sandbox", "5.15.0", "#1 SMP", "x86_64")
+    return _UnameResult("Linux", "sandbox", "5.15.0", "#1 SMP", "x86_64")
 
 
 def patch_os_uname() -> None:
     """Install a fallback os.uname() when container/sandbox blocks uname with PermissionError/OSError."""
-    global _UNAME_PATCHED
     if _UNAME_PATCHED:
         return
     uname_fn = getattr(os, "uname", None)
     if uname_fn is None:
-        _UNAME_PATCHED = True
+        globals()["_UNAME_PATCHED"] = True
         return
     try:
         uname_fn()
@@ -50,8 +49,8 @@ def patch_os_uname() -> None:
         os.uname = _sandbox_uname
         plat_mod = sys.modules.get("platform")
         if plat_mod is not None and hasattr(plat_mod, "_uname_cache"):
-            plat_mod._uname_cache = None
-    _UNAME_PATCHED = True
+            setattr(plat_mod, "_uname_cache", None)
+    globals()["_UNAME_PATCHED"] = True
 
 
 def _resolve_venv_python(scripts_dir: Path) -> tuple[Path, Path] | tuple[None, None]:

@@ -33,6 +33,8 @@
 - 待交接或未尝试：`本次归档尚未完成，请先核对文件结果。`。
 - 未知或缺少可靠结果：`归档结果尚未确认，请先核对文件结果。`。
 
+同时，无论上述归档状态如何，只要调用了本 Skill，最终面向用户输出的正文末尾均须按照 [SKILL.md](../SKILL.md) 第 5 步的原文模板附上 `【数据统计】已完成` 结束提示语与后续引导选项。
+
 ## 公开交付 API
 
 从已确认的 `.skills/ym-deposit-reportanalysis/scripts/` 加载 `xlsx_delivery`（在默认任务目录 `./` 中调用）：
@@ -40,14 +42,14 @@
 | 模块与交付函数 | 位置参数及核心选项 |
 |---|---|
 | `xlsx_delivery.create_workbook_delivery` | `spec, output`；`protected_inputs=(), recalc=False, recalc_timeout=30, auto_version=False` |
-| `xlsx_delivery.edit_workbook_delivery` | `source, output, spec`；`protected_inputs=(), recalc=False, allow_inherited_errors=False, allow_drop_shapes=False` |
+| `xlsx_delivery.edit_workbook_delivery` | `source, output, spec`；`protected_inputs=(), recalc=False, allow_inherited_errors=False, allow_drop_shapes=False, autofit=True` |
 | `xlsx_delivery.convert_spreadsheet_delivery` | `source, output`；`protected_inputs=(), encoding=None, recalc=False, auto_version=False` |
-| `xlsx_delivery.save_workbook_delivery` | `wb, output`；`protected_inputs=(), source_path=None, recalc=False, allow_inherited_errors=False` |
-| `xlsx_delivery.save_dataframe_delivery` | `data, output`；`protected_inputs=(), index=False, sheet_name="Sheet1", recalc=False` |
+| `xlsx_delivery.save_workbook_delivery` | `wb, output`；`protected_inputs=(), source_path=None, recalc=False, allow_inherited_errors=False, autofit=True` |
+| `xlsx_delivery.save_dataframe_delivery` | `data, output`；`protected_inputs=(), index=False, sheet_name="Sheet1", recalc=False, autofit=True` |
 | `xlsx_delivery.deliver_workbook` | `staged_or_output, output=None`；`protected_inputs=(), source_path=None, recalc=False, remove_staged=False` |
 
 上述所有 API 均：
-1. 拒绝写入 `./` 以外路径或覆盖 `protected_inputs`；
+1. 拒绝写入 `./` 以外路径、拒绝覆盖 `protected_inputs`/已加载模板（`run_py.py` 亦会在运行时追踪 `wb._xlsx_source_path` 并拦截 `wb.save` 原地覆盖）或 `./` 中已存在的既有文件（`auto_version=False` 时强制要求全新无冲突文件名）；
 2. 先在 `./` 暂存，执行数十毫秒级 ZIP/OOXML 完整校验与纯 Python 公式错误静态扫描（默认 `recalc=False` 不启动 LibreOffice；显式传 `recalc=True` 时才会执行 `recalc.py` 重算；有错即抛异常阻断发布与归档）；
 3. 原子发布 `./<output>`；
 4. 无条件调用 `finalize_delivery()` 归档至 `./output/{questionId}/<output>` 并做 SHA-256 双端一致性校验（归档失败记录为 `archive_status=failed` 与 `warnings`，不销毁已发布主文件）。

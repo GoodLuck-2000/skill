@@ -1,17 +1,17 @@
+"""Environment self-check and dependency gate for spreadsheet skills."""
+
 import argparse
+import importlib
 import importlib.util
-import json
 import os
 from pathlib import Path
-import subprocess
 import sys
-import tempfile
 
-_scripts_dir = str(Path(__file__).resolve().parent)
-if _scripts_dir not in sys.path:
-    sys.path.append(_scripts_dir)
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.append(_SCRIPTS_DIR)
 
-from _bootstrap import bootstrap
+from _bootstrap import bootstrap  # pylint: disable=wrong-import-position
 
 bootstrap()
 
@@ -26,10 +26,10 @@ WORKSPACE_PLACEHOLDER = "<workspace>"
 
 def get_task_workspace():
     """获取 SKILL.md 定义的 ./ 任务工作目录（即 <workspace> 对应的真实目录）"""
-    # 方法1：环境变量 WORKSPACE_DIR
     env_ws = os.environ.get("WORKSPACE_DIR")
     if env_ws:
         return env_ws
+    return None
 
 
 def output_candidates(output_path=None):
@@ -120,9 +120,8 @@ def resolve_output_dir(output_path):
 
 def run_check():
     """环境自检"""
-    # 检查表格处理核心依赖（openpyxl 必选，pandas 可选上报）
     try:
-        import openpyxl
+        import openpyxl  # pylint: disable=import-outside-toplevel
     except ImportError as exc:
         print(
             f"DEPENDENCY_ERROR: missing required spreadsheet dependency openpyxl ({exc}). "
@@ -140,7 +139,7 @@ def run_check():
         try:
             pandas_mod = importlib.import_module("pandas")
             print(f"check-ok pandas={getattr(pandas_mod, '__version__', 'available')}")
-        except Exception as exc:
+        except (ImportError, OSError, RuntimeError, ValueError) as exc:
             print(f"check-warn pandas=import_failed reason={exc}")
 
     scripts_root = Path(__file__).resolve().parent
@@ -187,6 +186,7 @@ def run_check():
 
 
 def main():
+    """CLI entrypoint for --check verification."""
     parser = argparse.ArgumentParser(description="环境检查.")
     parser.add_argument("--check", action="store_true",
                         help="运行环境检查")

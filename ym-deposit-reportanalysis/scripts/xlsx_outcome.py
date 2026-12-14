@@ -4,6 +4,7 @@ import json
 
 
 def failure(code, message, *, action="inspect_task", **fields):
+    """Build a structured failure payload without inferring retry safety."""
     return {
         "status": "failed",
         "error_code": code,
@@ -14,6 +15,7 @@ def failure(code, message, *, action="inspect_task", **fields):
 
 
 def spec_identity(spec):
+    """Compute a deterministic SHA-256 hex digest for a JSON-serializable spec."""
     return hashlib.sha256(
         json.dumps(spec, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
     ).hexdigest()

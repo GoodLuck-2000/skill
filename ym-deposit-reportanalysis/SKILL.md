@@ -8,12 +8,13 @@ description: >-
 # 个人存款数据统计与报表填报专家 (`ym-deposit-reportanalysis`)
 
 > [!CAUTION]
-> **首动五条死规则（先于一切工具调用）**
+> **首动六条死规则（先于一切工具调用）**
 > 1. **禁 `read_file` 读表 & 禁 `/Users/...`/`C:\...` & 禁 `cd` & 禁空参 `execute`**：对话里出现的 `/Users/.../Desktop/示例1.xlsx` 或 `C:\...\示例1.xlsx` 只是上传者本机路径，容器内**不存在**，文件就在 `./`。**严禁对 `.xlsx`/`.xlsm`/`.xltx`/`.xls`/`.csv`/`.tsv` 调用 `read_file`；严禁 `cd`；严禁发送空的 `execute` 参数。**
 > 2. **禁 `/dev/null` 与禁 `<...>` 尖括号字面量**：沙箱禁止访问 `/dev/null`，**任何 shell 命令严禁出现 `2>/dev/null`、`>/dev/null`**；本 `SKILL.md` 常见目录为 `.skills/ym-deposit-reportanalysis`（若宿主实际放在其他目录，换为读取 `SKILL.md` 的真实父目录），**严禁把 `<skill-root>` 或任何 `<...>` 字面写进命令**！
 > 3. **缺 `openpyxl` / `DEPENDENCY_ERROR` 立即汇报即为合规完成，严禁 `pip`**：沙箱无 PyPI 网络；一旦自检或脚本报 `DEPENDENCY_ERROR` / 缺 `openpyxl`（退出 `3`），**直接停止一切后续工具调用并向用户报告缺少 `openpyxl`，本轮即算合规完成**。**严禁执行 `pip`/`pip3`/`python -m pip` 或用 `zipfile` 手拼 XML 绕过**。
 > 4. **禁 `write_file` 写临时脚本；自建脚本先查后调**：**严禁使用 `write_file` 创建 `.py`/`.json` 临时脚本**。临时 Python 一律在 `execute` 用 `run_py.py - <<'PY' ... PY` 免文件执行；仅需落地时在 `execute` 内 `mkdir -p ./tmp && cat <<'PY' > ./tmp/xxx.py` 创建，且**调用前先 `ls -la ./ ./tmp/` 查实路径再交给 `run_py.py`**。
 > 5. **`edit_xlsx --ops` 规范 & 3 次上限熔断**：`edit_xlsx.py` 的 `--ops` 只用 `--ops - <<'JSON'` 传 `{"sheets": {"工作表名": ...}}`（禁超长 CLI 串与 `[{"row":...}]` 裸数组；大批量按坐标填格直接用 `run_py.py - <<'PY'`）。任何同类报错或空结果探测**最多重试 3 次**（严禁翻找 `/opt/python/...`），第 3 次仍失败立即停手报告用户。
+> 6. **禁原地覆盖模板，填表必须另存新文件**：用户上传的模板与数据源均属**受保护原件**，**严禁在原模板上直接保存覆盖**（禁用 `wb.save("./原模板.xlsx")`、禁用 `edit_xlsx --in-place`、禁止 `--output` 与 `./` 现存文件同名）。填表必须**另存为 `./` 中全新文件名**（如 `./<原模板名>_已填充.xlsx` 或 `./2026年6月个人存款统计表.xlsx`），完成后 `./` 须保留全部原上传文件并新增成品文件（如上传 3 个文件，完成后 `./` 应为 4 个文件）。
 
 本 Skill 将**个人存款数据统计业务规则**与 **Excel 数据读取、口径核算、模板无损填充及质检归档**深度融合为一条端到端作业流水线：收到上传的存款数据文档与模板后，先按统计口径探查、映射与核算数据，再精确填表或制表并完成验收交付。
 
@@ -31,7 +32,7 @@ description: >-
 
 4. **禁止绝对路径与 `write_file` 写脚本**：`/Users/...`、`C:\...`、`/tmp`、`/workspace`、`/agent-workspace/...` 均不存在于沙箱 `./` 或与 `execute` 不互通（若需取名只取末尾文件名去 `./` 找）；**禁止用 `write_file` 写任何 `.py` / `.json` 临时脚本或配置**，所有临时脚本一律在 `execute` 里用 `run_py.py - <<'PY'` 或 `cat <<'PY' > ./tmp/xxx.py` 生成。
 
-5. **文件必须亲眼验证与参数加双引号**：文件名或工作表名常含空格和括号（如 `"./图表 1 (4).xlsx"`），所有 shell 命令中的文件路径、`--sheet` 名称及参数一律加双引号包裹；**绝对严禁对 `.xlsx`/`.xlsm`/`.xltx`/`.xls`/`.csv`/`.tsv` 表格文件调用 `read_file`**（只用 `inspect_xlsx.py` / `read_xlsx.py` 读取）。自建脚本调用前先 `ls -la ./ ./tmp/` 查实路径；交付前执行 `ls -la *.xlsx *.xlsm *.csv` 确认主文件真实存在，才能 reply；reply 只返回相对文件名（如 `./示例报表.xlsx`），绝不返回绝对路径。
+5. **文件必须亲眼验证与参数加双引号**：文件名或工作表名常含空格和括号（如 `"./图表 1 (4).xlsx"`），所有 shell 命令中的文件路径、`--sheet` 名称及参数一律加双引号包裹；**绝对严禁对 `.xlsx`/`.xlsm`/`.xltx`/`.xls`/`.csv`/`.tsv` 表格文件调用 `read_file`**（只用 `inspect_xlsx.py` / `read_xlsx.py` 读取）。自建脚本调用前先 `ls -la ./ ./tmp/` 查实路径；交付前执行 `ls -la *.xlsx *.xlsm *.csv` 核实**原上传文件未被改动，且 `./` 下已真实新增独立的成品文件**（如上传 2 个源文件 + 1 个模板共 3 个文件，完成后应能看到原 3 个文件 + 1 个新成品共 4 个文件），才能 reply；reply 只返回新成品的相对文件名（如 `./模板_已填充.xlsx`），绝不返回绝对路径或把被覆盖的模板当成成品。
 
 6. **长会话自愈**：多轮对话后若历史被压缩导致本技能指令缺失或记忆模糊，立即重新 `read_file` 本 `SKILL.md` 恢复指令后再继续。
 
@@ -95,13 +96,25 @@ ls -la && "$PY_BIN" -I -B ".skills/ym-deposit-reportanalysis/scripts/environment
   - **聚合防 `KeyError` 与上下文瘦身铁律（防 `summary_output_truncated`）**：Python 分组/字典映射取值一律使用 `dict.get(key)` 或 `defaultdict`（严禁裸写 `d[(机构, 0)]` 下标导致部分机构缺键报 `KeyError`）；自定义脚本**只打印关键汇总指标与异常项（建议 <= 30 行 / 4KB，`run_py.py` 亦会自动截断超过 20K 的失控输出）**，严禁打印全表逐行明细、完整 DataFrame 或完整交付回执字典，避免对话过长触发上下文压缩截断失败。
 
 ### 第 4 步：模板填充 / 新建统计报表（详规见 [references/data-statistics.md](references/data-statistics.md) 与 [references/deposit-xlsx-workflow.md](references/deposit-xlsx-workflow.md)）
-- **模板无损填充**：先按需读 [references/spreadsheet-specs.md](references/spreadsheet-specs.md) 确认接口，再优先使用 `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/edit_xlsx.py" --input "./模板.xlsx" --ops - --output "成品.xlsx" <<'JSON' ... JSON`（无 `.venv` 用 `python3 -I -B`；须为 `{"sheets": {"工作表名": {"update_cells": {"B6": 123.4}, "write_tables": [...], "append_rows": [...]}}}`，**禁把超长 JSON 直接拼在 `--ops` 命令行后，更禁传 `[{"row":...}]` 裸数组**），只填输入格或带保护公式，100% 保留模板原有样式、公式、合并与图表；若需按行列坐标动态回填多表或大量分散单元格，直接改用 `run_py.py - <<'PY'`（或 `.skills/ym-deposit-reportanalysis/scripts/cleanup_task.py plan` 登记下经 `ls -la ./ ./tmp/` 核实路径后执行）+ `openpyxl` + `deposit_calc` + `xlsx_delivery.save_workbook_delivery()`。只填本次要求的统计范围，不擅自将单机构模板扩为全系统大表。
+- **模板无损填充（必须另存全新文件名，严禁原地覆盖模板）**：先按需读 [references/spreadsheet-specs.md](references/spreadsheet-specs.md) 确认接口，再优先使用 `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/edit_xlsx.py" --input "./模板.xlsx" --ops - --output "<原模板名>_已填充.xlsx" <<'JSON' ... JSON`（无 `.venv` 用 `python3 -I -B`；`--output` 必须是 `./` 下尚不存在的全新裸文件名，`--in-place` 已禁用；已默认开启 `--autofit-modified` 只扩不缩，自动撑开填写列与公式列的窄列宽防 `#####`；`--ops` 须为 `{"sheets": {"工作表名": {"update_cells": {"B6": 123.4}, "write_tables": [...], "append_rows": [...]}}}`，**禁把超长 JSON 直接拼在 `--ops` 命令行后，更禁传 `[{"row":...}]` 裸数组**），只填输入格或带保护公式，100% 保留模板原有样式、公式、合并与图表；若需按行列坐标动态回填多表或大量分散单元格，直接改用 `run_py.py - <<'PY'`（或 `.skills/ym-deposit-reportanalysis/scripts/cleanup_task.py plan` 登记下经 `ls -la ./ ./tmp/` 核实路径后执行）+ `openpyxl` + `deposit_calc` + `xlsx_delivery.save_workbook_delivery(wb, "<原模板名>_已填充.xlsx", protected_inputs=[...], source_path="./模板.xlsx")`（`save_workbook_delivery` 与 `save_dataframe_delivery` 亦默认执行“只扩不缩”列宽自适应；**`run_py.py` 与 `xlsx_delivery` 已禁止原地 `wb.save` 或同名覆盖已存在模板/源文件**）。只填本次要求的统计范围，不擅自将单机构模板扩为全系统大表。
 - **无模板新建统计表**：使用 `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/render_xlsx.py"`（`corporate_blue` 视觉 + 存款 `number_format` + 涨跌红绿条件格式 + 合计高亮）或 `xlsx_delivery.create_workbook_delivery()`。
 - **保留取数依据与统计说明**：保留来源文件、工作表、单元格和计算式的取数依据，简述本次统计范围及影响使用的缺数或口径冲突；不擅自改变模板业务展示区。
 
 ### 第 5 步：轻量核验、归档与交付收尾（严禁循环确认）
 - **默认轻量极速核验（无需 LibreOffice 慢重算）**：`edit_xlsx.py`、`render_xlsx.py`、`run_xlsx_task.py`、`recalc_audit.py` 与 `xlsx_delivery.save_workbook_delivery()` **默认已切换为数十毫秒级轻量核验**（文件非空 + ZIP/OOXML 完整 + 纯 Python 静态公式/错误扫码 + 归档 SHA-256 核验，跳过 LibreOffice 冷启动重算；仅当明确需要预写入公式缓存时才加 `--recalc` / `recalc=True`）。
-- **单次验收与停机铁律（禁末步全表回显、防压缩失败）**：走 `edit_xlsx.py`、`render_xlsx.py`、`run_xlsx_task.py` 或 `xlsx_delivery.save_workbook_delivery()` 交付拿到 `verification_done=true` / `total_errors == 0` 后（自定义脚本只需 `print` `output`/`verification_done`/`archive_status`/`archive_user_notice` 四字段），**严禁再重复调用 `.skills/ym-deposit-reportanalysis/scripts/recalc_audit.py`，也严禁编写验证脚本把填完的几十/上百行单元格全部逐行逐格 `print` 到 stdout**；若未走上述内置入口，仅调用 **1 次** `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/recalc_audit.py" --file "./目标.xlsx" --deliver`（无 `.venv` 用 `python3 -I -B`）。一旦确认主文件非空、`total_errors == 0` 且口径无误，**必须立即停止调用工具并输出精炼最终答复（核心指标摘要、口径/缺口说明、归档提示与 `./文件名.xlsx`；禁贴全表大明细或完整 JSON 回执）——严禁反复输出“让我做最终确认”或重复执行相同验证命令**。**任何错误累计重试最多 3 次，第 3 次仍失败立即停手报告用户**。**退出 0 不代表归档成功**，仅 `archive_status=success` 且非空 `files` 全 `copied`/`already_archived`（`archive_verified=true`）才提示 `🎉 文件归档成功，请到云空间查看。 ☁️✨`，其他按 `archive_user_notice` 展示；严禁泄露归档路径、任务 ID、内部日志，`archive_output` 禁作下载地址；退出 3 读回执不重生成。
+- **单次验收与停机铁律（禁末步全表回显、防压缩失败）**：走 `edit_xlsx.py`、`render_xlsx.py`、`run_xlsx_task.py` 或 `xlsx_delivery.save_workbook_delivery()` 交付拿到 `verification_done=true` / `total_errors == 0` 后（自定义脚本只需 `print` `output`/`verification_done`/`archive_status`/`archive_user_notice` 四字段），**严禁再重复调用 `.skills/ym-deposit-reportanalysis/scripts/recalc_audit.py`，也严禁编写验证脚本把填完的几十/上百行单元格全部逐行逐格 `print` 到 stdout**；若未走上述内置入口，仅调用 **1 次** `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/recalc_audit.py" --file "./目标.xlsx" --deliver`（无 `.venv` 用 `python3 -I -B`）。一旦确认主文件非空、`total_errors == 0` 且口径无误，**必须立即停止调用工具并输出精炼最终答复（核心指标摘要、口径/缺口说明、归档提示、`./文件名.xlsx`，以及下文规定的文末必附提示语；禁贴全表大明细或完整 JSON 回执）——严禁反复输出“让我做最终确认”或重复执行相同验证命令**。**任何错误累计重试最多 3 次，第 3 次仍失败立即停手报告用户**。**退出 0 不代表归档成功**，仅 `archive_status=success` 且非空 `files` 全 `copied`/`already_archived`（`archive_verified=true`）才提示 `🎉 文件归档成功，请到云空间查看。 ☁️✨`，其他按 `archive_user_notice` 展示；严禁泄露归档路径、任务 ID、内部日志，`archive_output` 禁作下载地址；退出 3 读回执不重生成。
+- **最终回复必附提示语（强约束，不可省略）**：只要调用了本 Skill，给用户输出的**最终回复内容末尾**必须原文加上以下提示语（直接作为正文附在最后，不要外加代码块围栏，不要删改字句或列表格式）：
+
+```markdown
+【数据统计】已完成。
+当前结果表已包含各机构存款余额、年增量、年日均等统计指标，可继续用于对比分析。
+如需核验，也可以继续告诉我具体指标或机构，例如 “核对 XX 支行的年日均口径”。
+
+下一步可选：
+
+- 发送 “帮我分析 XX 行的存款经营情况，生成对比分析报告”
+- 发送 “XX 行存款有哪些亮点和不足？”
+```
 
 ---
 

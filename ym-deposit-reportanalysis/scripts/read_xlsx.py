@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from dataclasses import dataclass
 import datetime
 import json
 import math
@@ -17,14 +18,12 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 if __package__ in (None, ""):
-    _scripts_dir = str(Path(__file__).resolve().parent)
-    if _scripts_dir not in sys.path:
-        sys.path.insert(0, _scripts_dir)
+    _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
 
+# pylint: disable=wrong-import-position
 from _bootstrap import DependencyError, bootstrap, require_package
-
-bootstrap()
-
 from archive_delivery import finalize_delivery, validate_delivery_output, validate_input_path
 from office.runtime import check_runtime
 from xlsx_delivery import (
@@ -35,10 +34,26 @@ from xlsx_delivery import (
     normalize_punctuation_name,
     resolve_task_input_path,
 )
+# pylint: enable=wrong-import-position
+
+bootstrap()
 
 CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 UNSUPPORTED_WPS_SUFFIXES = {".wps", ".et", ".ett"}
 LEGACY_EXCEL_SUFFIXES = {".xls", ".xlt", ".xlsb"}
+_READ_OPTION_KEYS = frozenset({"max_rows", "offset", "include_styles"})
+
+
+@dataclass(frozen=True)
+class _ExcelReadOptions:
+    """Internal query parameters for workbook reading and OOXML fallback."""
+
+    summary: bool = False
+    sheet_name: str | None = None
+    cell_range: str | None = None
+    max_rows: int = 100
+    offset: int = 0
+    include_styles: bool = False
 
 
 class UnsupportedInputError(ValueError):
@@ -124,361 +139,409 @@ def _parse_range_bounds(range_spec: str) -> tuple[int, int, int, int]:
     return int(m1.group(2)), _col_to_index(m1.group(1)), int(m2.group(2)), _col_to_index(m2.group(1))
 
 
-def _read_excel_xml_fallback(
-    path: Path,
-    features: dict,
-    *,
-    summary: bool = False,
-    sheet_name: str | None = None,
-    cell_range: str | None = None,
-    max_rows: int = 100,
-    offset: int = 0,
+def _load_xml_shared_strings(zf: zipfile.ZipFile, norm_to_raw: dict[str, str]) -> list[str]:
+    shared_strings: list[str] = []
+    if "xl/sharedstrings.xml" not in norm_to_raw:
+        return shared_strings
+    sst_root = ET.fromstring(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
+    for si in sst_root:
+        if si.tag.rsplit("}", 1)[-1] != "si":
+            continue
+        parts: list[str] = []
+        for child in si:
+            ctag = child.tag.rsplit("}", 1)[-1]
+            if ctag == "t":
+                parts.append(child.text or "")
+            elif ctag == "r":
+                parts.extend(sub.text or "" for sub in child if sub.tag.rsplit("}", 1)[-1] == "t")
+        shared_strings.append("".join(parts))
+    return shared_strings
+
+
+def _load_xml_rels_and_sheets(
+    zf: zipfile.ZipFile, norm_to_raw: dict[str, str]
+) -> tuple[list[tuple[str, str | None]], list[str]]:
+    rels_map: dict[str, str] = {}
+    if "xl/_rels/workbook.xml.rels" in norm_to_raw:
+        rels_root = ET.fromstring(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
+        for rel in rels_root:
+            rid = rel.get("Id")
+            tgt = (rel.get("Target") or "").replace("\\", "/").lstrip("/")
+            if rid and tgt:
+                rels_map[rid] = (tgt if tgt.startswith("xl/") else f"xl/{tgt}").lower()
+
+    wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
+    sheet_entries: list[tuple[str, str | None]] = []
+    defined_names: list[str] = []
+    for elem in wb_root.iter():
+        tag = elem.tag.rsplit("}", 1)[-1]
+        if tag == "sheet":
+            sname = elem.get("name", "")
+            rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "id"), None)
+            sheet_entries.append((sname, rels_map.get(rid or "")))
+        elif tag == "definedName" and elem.get("name"):
+            defined_names.append(elem.get("name", ""))
+    return sheet_entries, defined_names
+
+
+def _parse_xml_number(raw_txt: str) -> object:
+    try:
+        num = int(raw_txt) if re.fullmatch(r"-?\d+", raw_txt) else float(raw_txt)
+        return None if (isinstance(num, float) and (math.isnan(num) or math.isinf(num))) else num
+    except ValueError:
+        return raw_txt
+
+
+def _decode_xml_cell_value(ctype: str, v_el, is_el, shared_strings: list[str]) -> object:
+    if ctype == "inlineStr" and is_el is not None:
+        return "".join(el.text or "" for el in is_el.iter() if el.tag.rsplit("}", 1)[-1] == "t")
+    if v_el is None or v_el.text is None:
+        return None
+    if ctype == "s":
+        try:
+            return shared_strings[int(v_el.text)]
+        except (ValueError, IndexError):
+            return v_el.text
+    if ctype == "b":
+        return v_el.text.strip() in ("1", "true", "True")
+    raw_txt = v_el.text.strip()
+    return raw_txt if ctype in ("str", "e") else _parse_xml_number(raw_txt)
+
+
+def _parse_xml_cell_elem(elem, shared_strings: list[str]) -> dict | None:
+    coord = elem.get("r", "")
+    match = _CELL_COORD_RE.match(coord)
+    if not match:
+        return None
+    children = {child.tag.rsplit("}", 1)[-1]: child for child in elem}
+    f_el = children.get("f")
+    formula = ("=" + f_el.text) if (f_el is not None and f_el.text) else None
+    v_val = _decode_xml_cell_value(
+        elem.get("t", ""), children.get("v"), children.get("is"), shared_strings
+    )
+    if formula is None and v_val is None:
+        return None
+    return {
+        "r_idx": int(match.group(2)),
+        "c_idx": _col_to_index(match.group(1)),
+        "coord": coord,
+        "formula": formula,
+        "value": v_val,
+    }
+
+
+def _record_xml_ws_elem(elem, sname: str, shared_strings: list[str], state: dict) -> None:
+    tag = elem.tag.rsplit("}", 1)[-1]
+    if tag == "mergeCell" and elem.get("ref"):
+        state["merges"].append(elem.get("ref", ""))
+        return
+    if tag != "c":
+        return
+    parsed = _parse_xml_cell_elem(elem, shared_strings)
+    if parsed is None:
+        return
+    formula = parsed["formula"]
+    v_val = parsed["value"]
+    if formula is not None:
+        state["formulas"] += 1
+        if v_val is None:
+            state["uncached"] += 1
+        elif isinstance(v_val, str) and v_val.startswith("#"):
+            state["error_cells"].append(f"{sname}!{parsed['coord']}:{v_val}")
+    item: dict = {"coord": parsed["coord"], "value": v_val}
+    if formula is not None:
+        item["formula"] = formula
+    state["rows_map"].setdefault(parsed["r_idx"], []).append((parsed["c_idx"], item))
+    state["max_r"] = max(state["max_r"], parsed["r_idx"])
+    state["max_c"] = max(state["max_c"], parsed["c_idx"])
+
+
+def _collect_xml_sheet_data(
+    raw_xml: bytes, sname: str, shared_strings: list[str], error_cells: list[str]
 ) -> dict:
+    state: dict = {
+        "merges": [],
+        "rows_map": {},
+        "max_r": 0,
+        "max_c": 0,
+        "formulas": 0,
+        "uncached": 0,
+        "error_cells": error_cells,
+    }
+    for elem in ET.fromstring(raw_xml).iter():
+        _record_xml_ws_elem(elem, sname, shared_strings, state)
+    return state
+
+
+def _build_xml_sheet_entry(sname: str, parsed_ws: dict, opts: _ExcelReadOptions) -> dict:
+    max_r = parsed_ws["max_r"]
+    max_c = parsed_ws["max_c"]
+    sheet_entry: dict = {
+        "name": sname,
+        "max_row": max_r,
+        "max_column": max_c,
+        "formula_count": parsed_ws["formulas"],
+        "uncached_formula_count": parsed_ws["uncached"],
+        "merged_ranges": parsed_ws["merges"],
+        "chart_count": 0,
+    }
+    if opts.summary:
+        return sheet_entry
+    if opts.cell_range:
+        r1, c1, r2, c2 = _parse_range_bounds(opts.cell_range)
+    else:
+        r1, r2 = 1 + opts.offset, min(max_r, opts.offset + opts.max_rows)
+        c1, c2 = 1, max_c
+    cells_data = []
+    for r_i in range(r1, r2 + 1):
+        ordered = sorted(parsed_ws["rows_map"].get(r_i, []), key=lambda pair: pair[0])
+        row_items = [it for c_i, it in ordered if c1 <= c_i <= c2]
+        if row_items:
+            cells_data.append(row_items)
+    sheet_entry["rows_returned"] = len(cells_data)
+    sheet_entry["truncated"] = (not opts.cell_range) and (max_r > opts.offset + opts.max_rows)
+    sheet_entry["rows"] = cells_data
+    return sheet_entry
+
+
+def _read_single_xml_sheet_entry(
+    zf: zipfile.ZipFile,
+    norm_to_raw: dict[str, str],
+    sheet_spec: tuple[int, str, str | None],
+    shared_strings: list[str],
+    state: dict,
+) -> dict:
+    idx, sname, tgt_norm = sheet_spec
+    if not tgt_norm or tgt_norm not in norm_to_raw:
+        guess = f"xl/worksheets/sheet{idx}.xml"
+        tgt_norm = guess if guess in norm_to_raw else None
+    if tgt_norm and "chartsheet" in tgt_norm:
+        return {
+            "name": sname,
+            "sheet_type": "chartsheet",
+            "max_row": 0,
+            "max_column": 0,
+            "formula_count": 0,
+            "uncached_formula_count": 0,
+            "merged_ranges": [],
+            "chart_count": 0,
+        }
+    parsed_ws = (
+        _collect_xml_sheet_data(zf.read(norm_to_raw[tgt_norm]), sname, shared_strings, state["error_cells"])
+        if tgt_norm and tgt_norm in norm_to_raw
+        else {"merges": [], "rows_map": {}, "max_r": 0, "max_c": 0, "formulas": 0, "uncached": 0}
+    )
+    state["total_formulas"] += parsed_ws["formulas"]
+    state["uncached_formulas"] += parsed_ws["uncached"]
+    return _build_xml_sheet_entry(sname, parsed_ws, state["opts"])
+
+
+def _collect_xml_workbook_sheets(
+    zf: zipfile.ZipFile, norm_to_raw: dict[str, str], shared_strings: list[str], opts: _ExcelReadOptions
+) -> dict:
+    sheet_entries, defined_names = _load_xml_rels_and_sheets(zf, norm_to_raw)
+    all_sheet_names = [s for s, _ in sheet_entries]
+    if opts.sheet_name and opts.sheet_name not in all_sheet_names:
+        raise ValueError(f"Worksheet not found: {opts.sheet_name!r}")
+    selected = [(s, t) for s, t in sheet_entries if (not opts.sheet_name or s == opts.sheet_name)]
+
+    state: dict = {
+        "total_formulas": 0,
+        "uncached_formulas": 0,
+        "error_cells": [],
+        "opts": opts,
+    }
+    sheets_out = [
+        _read_single_xml_sheet_entry(zf, norm_to_raw, (idx, sname, tgt_norm), shared_strings, state)
+        for idx, (sname, tgt_norm) in enumerate(selected, start=1)
+    ]
+    return {
+        "all_sheet_names": all_sheet_names,
+        "defined_names": defined_names,
+        "total_formulas": state["total_formulas"],
+        "uncached_formulas": state["uncached_formulas"],
+        "error_cells": state["error_cells"],
+        "sheets_out": sheets_out,
+    }
+
+
+def _read_excel_xml_fallback(path: Path, features: dict, opts: _ExcelReadOptions) -> dict:
     """Stdlib OOXML fallback when openpyxl cannot load chartsheets or quirky styles."""
     with zipfile.ZipFile(path, "r") as zf:
         norm_to_raw = {n.replace("\\", "/").lstrip("./").lower(): n for n in zf.namelist()}
+        shared_strings = _load_xml_shared_strings(zf, norm_to_raw)
+        wb_data = _collect_xml_workbook_sheets(zf, norm_to_raw, shared_strings, opts)
 
-        shared_strings: list[str] = []
-        if "xl/sharedstrings.xml" in norm_to_raw:
-            sst_root = ET.fromstring(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
-            for si in sst_root:
-                if si.tag.rsplit("}", 1)[-1] == "si":
-                    parts: list[str] = []
-                    for child in si:
-                        ctag = child.tag.rsplit("}", 1)[-1]
-                        if ctag == "rPh":
-                            continue
-                        if ctag == "t":
-                            parts.append(child.text or "")
-                        elif ctag == "r":
-                            for sub in child:
-                                if sub.tag.rsplit("}", 1)[-1] == "t":
-                                    parts.append(sub.text or "")
-                    shared_strings.append("".join(parts))
+    return {
+        "format": "xlsx-summary" if opts.summary else "xlsx-model",
+        "file": path.name,
+        "sheet_names": wb_data["all_sheet_names"],
+        "defined_names": wb_data["defined_names"],
+        "total_formulas": wb_data["total_formulas"],
+        "uncached_formula_count": wb_data["uncached_formulas"],
+        "error_cells": wb_data["error_cells"][:100],
+        "has_drawings_shapes": features["has_drawings_shapes"],
+        "has_slicers": features["has_slicers"],
+        "bad_defined_names": features["bad_defined_names"],
+        "sheets": wb_data["sheets_out"],
+    }
 
-        rels_map: dict[str, str] = {}
-        if "xl/_rels/workbook.xml.rels" in norm_to_raw:
-            rels_root = ET.fromstring(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
-            for rel in rels_root:
-                rid = rel.get("Id")
-                tgt = (rel.get("Target") or "").replace("\\", "/").lstrip("/")
-                if rid and tgt:
-                    if not tgt.startswith("xl/"):
-                        tgt = f"xl/{tgt}"
-                    rels_map[rid] = tgt.lower()
 
-        wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
-        sheet_entries: list[tuple[str, str | None]] = []
-        defined_names: list[str] = []
-        for elem in wb_root.iter():
-            tag = elem.tag.rsplit("}", 1)[-1]
-            if tag == "sheet":
-                sname = elem.get("name", "")
-                rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "id"), None)
-                sheet_entries.append((sname, rels_map.get(rid or "")))
-            elif tag == "definedName" and elem.get("name"):
-                defined_names.append(elem.get("name", ""))
+def _resolve_openpyxl_sheet_name(sheetnames: list[str], sheet_name: str | None) -> list[str]:
+    if not sheet_name or sheet_name in sheetnames:
+        return [sheet_name] if sheet_name else list(sheetnames)
+    stripped = sheet_name.strip()
+    exact_strip = [s for s in sheetnames if s.strip() == stripped]
+    if len(exact_strip) == 1:
+        return exact_strip
+    target_norm = normalize_punctuation_name(stripped)
+    norm_matches = [s for s in sheetnames if normalize_punctuation_name(s.strip()) == target_norm]
+    if len(norm_matches) == 1:
+        return norm_matches
+    raise ValueError(f"Worksheet not found: {sheet_name!r}")
 
-        all_sheet_names = [s for s, _ in sheet_entries]
-        if sheet_name and sheet_name not in all_sheet_names:
-            raise ValueError(f"Worksheet not found: {sheet_name!r}")
-        selected = [(s, t) for s, t in sheet_entries if (not sheet_name or s == sheet_name)]
 
-        sheets_out = []
-        total_formulas = 0
-        uncached_formulas = 0
-        error_cells: list[str] = []
+def _build_cached_grid(ws_v) -> dict[tuple[int, int], object]:
+    cached_grid: dict[tuple[int, int], object] = {}
+    if hasattr(ws_v, "reset_dimensions"):
+        ws_v.reset_dimensions()
+    for r_idx, row_vals in enumerate(ws_v.iter_rows(values_only=True), start=1):
+        for c_idx, val in enumerate(row_vals, start=1):
+            if val is not None:
+                cached_grid[(r_idx, c_idx)] = _json_safe(val)
+    return cached_grid
 
-        for idx, (sname, tgt_norm) in enumerate(selected, start=1):
-            if not tgt_norm or tgt_norm not in norm_to_raw:
-                guess = f"xl/worksheets/sheet{idx}.xml"
-                tgt_norm = guess if guess in norm_to_raw else None
-            if tgt_norm and "chartsheet" in tgt_norm:
-                sheets_out.append({
-                    "name": sname,
-                    "sheet_type": "chartsheet",
-                    "max_row": 0,
-                    "max_column": 0,
-                    "formula_count": 0,
-                    "uncached_formula_count": 0,
-                    "merged_ranges": [],
-                    "chart_count": 0,
-                })
+
+def _count_sheet_formulas(
+    ws_f, sname: str, cached_grid: dict[tuple[int, int], object], error_cells: list[str]
+) -> tuple[int, int]:
+    sheet_formulas = 0
+    sheet_uncached = 0
+    for row in ws_f.iter_rows():
+        for cell in row:
+            raw = _json_safe(cell.value)
+            if not (isinstance(raw, str) and raw.startswith("=")):
                 continue
-
-            merges: list[str] = []
-            rows_map: dict[int, list[tuple[int, dict]]] = {}
-            max_r = 0
-            max_c = 0
-            sheet_formulas = 0
-            sheet_uncached = 0
-
-            if tgt_norm and tgt_norm in norm_to_raw:
-                ws_root = ET.fromstring(zf.read(norm_to_raw[tgt_norm]))
-                for elem in ws_root.iter():
-                    tag = elem.tag.rsplit("}", 1)[-1]
-                    if tag == "mergeCell" and elem.get("ref"):
-                        merges.append(elem.get("ref", ""))
-                    elif tag == "c":
-                        coord = elem.get("r", "")
-                        m = _CELL_COORD_RE.match(coord)
-                        if not m:
-                            continue
-                        c_idx = _col_to_index(m.group(1))
-                        r_idx = int(m.group(2))
-                        ctype = elem.get("t", "")
-                        f_el = v_el = is_el = None
-                        for child in elem:
-                            ctag = child.tag.rsplit("}", 1)[-1]
-                            if ctag == "f":
-                                f_el = child
-                            elif ctag == "v":
-                                v_el = child
-                            elif ctag == "is":
-                                is_el = child
-                        formula = ("=" + f_el.text) if (f_el is not None and f_el.text) else None
-                        v_val: object = None
-                        if ctype == "s" and v_el is not None and v_el.text is not None:
-                            try:
-                                v_val = shared_strings[int(v_el.text)]
-                            except (ValueError, IndexError):
-                                v_val = v_el.text
-                        elif ctype == "inlineStr" and is_el is not None:
-                            v_val = "".join(el.text or "" for el in is_el.iter() if el.tag.rsplit("}", 1)[-1] == "t")
-                        elif ctype == "b" and v_el is not None and v_el.text is not None:
-                            v_val = v_el.text.strip() in ("1", "true", "True")
-                        elif v_el is not None and v_el.text is not None:
-                            raw_txt = v_el.text.strip()
-                            if ctype in ("str", "e"):
-                                v_val = raw_txt
-                            else:
-                                try:
-                                    num = int(raw_txt) if re.fullmatch(r"-?\d+", raw_txt) else float(raw_txt)
-                                    v_val = None if (isinstance(num, float) and (math.isnan(num) or math.isinf(num))) else num
-                                except ValueError:
-                                    v_val = raw_txt
-
-                        if formula is not None:
-                            sheet_formulas += 1
-                            if v_val is None:
-                                sheet_uncached += 1
-                            elif isinstance(v_val, str) and v_val.startswith("#"):
-                                error_cells.append(f"{sname}!{coord}:{v_val}")
-
-                        if formula is None and v_val is None:
-                            continue
-                        item: dict = {"coord": coord, "value": v_val}
-                        if formula is not None:
-                            item["formula"] = formula
-                        rows_map.setdefault(r_idx, []).append((c_idx, item))
-                        max_r = max(max_r, r_idx)
-                        max_c = max(max_c, c_idx)
-
-            total_formulas += sheet_formulas
-            uncached_formulas += sheet_uncached
-            sheet_entry: dict = {
-                "name": sname,
-                "max_row": max_r,
-                "max_column": max_c,
-                "formula_count": sheet_formulas,
-                "uncached_formula_count": sheet_uncached,
-                "merged_ranges": merges,
-                "chart_count": 0,
-            }
-            if not summary:
-                if cell_range:
-                    r1, c1, r2, c2 = _parse_range_bounds(cell_range)
-                else:
-                    r1, r2 = 1 + offset, min(max_r, offset + max_rows)
-                    c1, c2 = 1, max_c
-                cells_data = []
-                for r_i in range(r1, r2 + 1):
-                    row_items = [
-                        it for c_i, it in sorted(rows_map.get(r_i, []), key=lambda pair: pair[0])
-                        if c1 <= c_i <= c2
-                    ]
-                    if row_items:
-                        cells_data.append(row_items)
-                sheet_entry["rows_returned"] = len(cells_data)
-                sheet_entry["truncated"] = (not cell_range) and (max_r > offset + max_rows)
-                sheet_entry["rows"] = cells_data
-            sheets_out.append(sheet_entry)
-
-        return {
-            "format": "xlsx-summary" if summary else "xlsx-model",
-            "file": path.name,
-            "sheet_names": all_sheet_names,
-            "defined_names": defined_names,
-            "total_formulas": total_formulas,
-            "uncached_formula_count": uncached_formulas,
-            "error_cells": error_cells[:100],
-            "has_drawings_shapes": features["has_drawings_shapes"],
-            "has_slicers": features["has_slicers"],
-            "bad_defined_names": features["bad_defined_names"],
-            "sheets": sheets_out,
-        }
+            sheet_formulas += 1
+            cached = cached_grid.get((cell.row, cell.column))
+            if cached is None:
+                sheet_uncached += 1
+            elif isinstance(cached, str) and cached.startswith("#"):
+                error_cells.append(f"{sname}!{cell.coordinate}:{cached}")
+    return sheet_formulas, sheet_uncached
 
 
-def _read_excel(
-    path: Path,
-    *,
-    summary: bool = False,
-    sheet_name: str | None = None,
-    cell_range: str | None = None,
-    max_rows: int = 100,
-    offset: int = 0,
-    include_styles: bool = False,
+def _extract_cell_entry(cell, cached_grid: dict[tuple[int, int], object], include_styles: bool) -> dict | None:
+    f_val = _json_safe(cell.value)
+    v_val = cached_grid.get((cell.row, cell.column))
+    if f_val is None and v_val is None and not cell.comment:
+        return None
+    item: dict = {"coord": cell.coordinate, "value": v_val}
+    if isinstance(f_val, str) and f_val.startswith("="):
+        item["formula"] = f_val
+    if cell.number_format and cell.number_format != "General":
+        item["number_format"] = cell.number_format
+    if cell.comment:
+        item["comment"] = cell.comment.text
+    if include_styles:
+        fc = _color_hex(cell.font.color) if cell.font else None
+        bg = _color_hex(cell.fill.fgColor) if cell.fill and cell.fill.fill_type else None
+        if fc:
+            item["font_color"] = fc
+        if bg:
+            item["fill_color"] = bg
+    return item
+
+
+def _slice_openpyxl_rows(
+    ws_f, cached_grid: dict[tuple[int, int], object], opts: _ExcelReadOptions
+) -> list[list[dict]]:
+    if opts.cell_range:
+        rows_iter = ws_f[opts.cell_range]
+        if not isinstance(rows_iter, tuple):
+            rows_iter = ((rows_iter,),)
+        elif rows_iter and not isinstance(rows_iter[0], tuple):
+            rows_iter = (rows_iter,)
+        sliced_rows = list(rows_iter)
+    else:
+        min_r = 1 + opts.offset
+        max_r = min(ws_f.max_row, opts.offset + opts.max_rows) if ws_f.max_row else 0
+        sliced_rows = list(ws_f.iter_rows(min_row=min_r, max_row=max_r)) if max_r >= min_r else []
+
+    cells_data = []
+    for row in sliced_rows:
+        row_cells = [
+            entry
+            for cell in row
+            if (entry := _extract_cell_entry(cell, cached_grid, opts.include_styles)) is not None
+        ]
+        if row_cells:
+            cells_data.append(row_cells)
+    return cells_data
+
+
+def _inspect_openpyxl_sheet(
+    ws_f, ws_v, sname: str, opts: _ExcelReadOptions, error_cells: list[str]
 ) -> dict:
-    openpyxl = require_package("openpyxl")
+    if not hasattr(ws_f, "merged_cells") or not hasattr(ws_f, "iter_rows"):
+        return {
+            "name": sname,
+            "sheet_type": "chartsheet",
+            "max_row": 0,
+            "max_column": 0,
+            "formula_count": 0,
+            "uncached_formula_count": 0,
+            "merged_ranges": [],
+            "chart_count": 0,
+        }
+    cached_grid = _build_cached_grid(ws_v)
+    sheet_formulas, sheet_uncached = _count_sheet_formulas(ws_f, sname, cached_grid, error_cells)
+    sheet_entry: dict = {
+        "name": sname,
+        "max_row": ws_f.max_row,
+        "max_column": ws_f.max_column,
+        "formula_count": sheet_formulas,
+        "uncached_formula_count": sheet_uncached,
+        "merged_ranges": [str(r) for r in ws_f.merged_cells.ranges],
+        "chart_count": len(getattr(ws_f, "_charts", [])),
+    }
+    if not opts.summary:
+        cells_data = _slice_openpyxl_rows(ws_f, cached_grid, opts)
+        sheet_entry["rows_returned"] = len(cells_data)
+        sheet_entry["truncated"] = (not opts.cell_range) and (ws_f.max_row > opts.offset + opts.max_rows)
+        sheet_entry["rows"] = cells_data
+    return sheet_entry
 
+
+def _read_excel(path: Path, opts: _ExcelReadOptions) -> dict:
+    openpyxl = require_package("openpyxl")
     features = inspect_ooxml_features(path)
     wb_formulas = None
     wb_values = None
     try:
         wb_formulas = openpyxl.load_workbook(path, data_only=False, read_only=False)
         wb_values = openpyxl.load_workbook(path, data_only=True, read_only=True)
-    except Exception:
+    except Exception:  # pylint: disable=broad-exception-caught
         if wb_formulas is not None:
             wb_formulas.close()
         if wb_values is not None:
             wb_values.close()
-        return _read_excel_xml_fallback(
-            path,
-            features,
-            summary=summary,
-            sheet_name=sheet_name,
-            cell_range=cell_range,
-            max_rows=max_rows,
-            offset=offset,
-        )
+        return _read_excel_xml_fallback(path, features, opts)
     try:
-        if sheet_name and sheet_name not in wb_formulas.sheetnames:
-            stripped = sheet_name.strip()
-            exact_strip = [s for s in wb_formulas.sheetnames if s.strip() == stripped]
-            if len(exact_strip) == 1:
-                sheet_name = exact_strip[0]
-            else:
-                target_norm = normalize_punctuation_name(stripped)
-                norm_matches = [
-                    s for s in wb_formulas.sheetnames if normalize_punctuation_name(s.strip()) == target_norm
-                ]
-                if len(norm_matches) == 1:
-                    sheet_name = norm_matches[0]
-                else:
-                    raise ValueError(f"Worksheet not found: {sheet_name!r}")
-        target_sheets = [sheet_name] if sheet_name else list(wb_formulas.sheetnames)
-
+        target_sheets = _resolve_openpyxl_sheet_name(list(wb_formulas.sheetnames), opts.sheet_name)
         sheets_out = []
         total_formulas = 0
         uncached_formulas = 0
-        error_cells = []
+        error_cells: list[str] = []
 
         for sname in target_sheets:
-            ws_f = wb_formulas[sname]
-            ws_v = wb_values[sname]
-            if not hasattr(ws_f, "merged_cells") or not hasattr(ws_f, "iter_rows"):
-                sheets_out.append({
-                    "name": sname,
-                    "sheet_type": "chartsheet",
-                    "max_row": 0,
-                    "max_column": 0,
-                    "formula_count": 0,
-                    "uncached_formula_count": 0,
-                    "merged_ranges": [],
-                    "chart_count": 0,
-                })
-                continue
-            merges = [str(r) for r in ws_f.merged_cells.ranges]
-            chart_count = len(getattr(ws_f, "_charts", []))
-
-            cached_grid: dict[tuple[int, int], object] = {}
-            if hasattr(ws_v, "reset_dimensions"):
-                ws_v.reset_dimensions()
-            for r_idx, row_vals in enumerate(ws_v.iter_rows(values_only=True), start=1):
-                for c_idx, val in enumerate(row_vals, start=1):
-                    if val is not None:
-                        cached_grid[(r_idx, c_idx)] = _json_safe(val)
-
-            sheet_formulas = 0
-            sheet_uncached = 0
-            for row in ws_f.iter_rows():
-                for cell in row:
-                    raw = _json_safe(cell.value)
-                    if isinstance(raw, str) and raw.startswith("="):
-                        sheet_formulas += 1
-                        cached = cached_grid.get((cell.row, cell.column))
-                        if cached is None:
-                            sheet_uncached += 1
-                        elif isinstance(cached, str) and cached.startswith("#"):
-                            error_cells.append(f"{sname}!{cell.coordinate}:{cached}")
-
-            total_formulas += sheet_formulas
-            uncached_formulas += sheet_uncached
-
-            sheet_entry = {
-                "name": sname,
-                "max_row": ws_f.max_row,
-                "max_column": ws_f.max_column,
-                "formula_count": sheet_formulas,
-                "uncached_formula_count": sheet_uncached,
-                "merged_ranges": merges,
-                "chart_count": chart_count,
-            }
-
-            if not summary:
-                if cell_range:
-                    rows_iter = ws_f[cell_range]
-                    if not isinstance(rows_iter, tuple):
-                        rows_iter = ((rows_iter,),)
-                    elif rows_iter and not isinstance(rows_iter[0], tuple):
-                        rows_iter = (rows_iter,)
-                    sliced_rows = list(rows_iter)
-                else:
-                    min_r = 1 + offset
-                    max_r = min(ws_f.max_row, offset + max_rows) if ws_f.max_row else 0
-                    sliced_rows = (
-                        list(ws_f.iter_rows(min_row=min_r, max_row=max_r))
-                        if max_r >= min_r
-                        else []
-                    )
-
-                cells_data = []
-                for row in sliced_rows:
-                    row_cells = []
-                    for cell in row:
-                        f_val = _json_safe(cell.value)
-                        v_val = cached_grid.get((cell.row, cell.column))
-                        if f_val is None and v_val is None and not cell.comment:
-                            continue
-                        item = {
-                            "coord": cell.coordinate,
-                            "value": v_val,
-                        }
-                        if isinstance(f_val, str) and f_val.startswith("="):
-                            item["formula"] = f_val
-                        if cell.number_format and cell.number_format != "General":
-                            item["number_format"] = cell.number_format
-                        if cell.comment:
-                            item["comment"] = cell.comment.text
-                        if include_styles:
-                            fc = _color_hex(cell.font.color) if cell.font else None
-                            bg = _color_hex(cell.fill.fgColor) if cell.fill and cell.fill.fill_type else None
-                            if fc:
-                                item["font_color"] = fc
-                            if bg:
-                                item["fill_color"] = bg
-                        row_cells.append(item)
-                    if row_cells:
-                        cells_data.append(row_cells)
-
-                sheet_entry["rows_returned"] = len(cells_data)
-                sheet_entry["truncated"] = (not cell_range) and (ws_f.max_row > offset + max_rows)
-                sheet_entry["rows"] = cells_data
-
-            sheets_out.append(sheet_entry)
+            entry = _inspect_openpyxl_sheet(wb_formulas[sname], wb_values[sname], sname, opts, error_cells)
+            total_formulas += entry["formula_count"]
+            uncached_formulas += entry["uncached_formula_count"]
+            sheets_out.append(entry)
 
         return {
-            "format": "xlsx-summary" if summary else "xlsx-model",
+            "format": "xlsx-summary" if opts.summary else "xlsx-model",
             "file": path.name,
             "sheet_names": wb_formulas.sheetnames,
             "defined_names": list(wb_formulas.defined_names.keys()),
@@ -578,11 +641,21 @@ def read_file(
     summary: bool = False,
     sheet: str | None = None,
     cell_range: str | None = None,
-    max_rows: int = 100,
-    offset: int = 0,
-    include_styles: bool = False,
+    **options,
 ) -> dict:
     """Read XLSX/XLSM/XLTX/CSV/TSV files programmatically with path resolution and security checks."""
+    unknown = set(options) - _READ_OPTION_KEYS
+    if unknown:
+        bad = next(iter(sorted(unknown)))
+        raise TypeError(f"read_file() got an unexpected keyword argument {bad!r}")
+    opts = _ExcelReadOptions(
+        summary=summary,
+        sheet_name=sheet,
+        cell_range=cell_range,
+        max_rows=int(options.get("max_rows", 100)),
+        offset=int(options.get("offset", 0)),
+        include_styles=bool(options.get("include_styles", False)),
+    )
     path, resolved_file = resolve_task_input_path(file_path, "input")
     hint = host_desktop_path_hint(file_path)
     if hint:
@@ -599,17 +672,9 @@ def read_file(
         raise UnsupportedInputError(f"不支持的文件格式 {suffix}；仅支持 .xlsx/.xlsm/.xltx/.csv/.tsv")
 
     if suffix in TABULAR_SUFFIXES:
-        data = _read_tabular(path, summary=summary, max_rows=max_rows, offset=offset)
+        data = _read_tabular(path, summary=opts.summary, max_rows=opts.max_rows, offset=opts.offset)
     else:
-        data = _read_excel(
-            path,
-            summary=summary,
-            sheet_name=sheet,
-            cell_range=cell_range,
-            max_rows=max_rows,
-            offset=offset,
-            include_styles=include_styles,
-        )
+        data = _read_excel(path, opts)
     if resolved_file:
         data["resolved_file"] = resolved_file
     return data
@@ -619,7 +684,7 @@ def read_file(
 read_xlsx = read_file
 
 
-def main(argv: list[str] | None = None) -> int:
+def _build_read_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, nargs="?", help="input .xlsx, .xlsm, .xltx, .csv, or .tsv file")
     parser.add_argument("--check", action="store_true", help="check read-only runtime support without output probes")
@@ -633,10 +698,56 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--include-styles", action="store_true", help="include font/fill hex colors for input-cell detection")
     parser.add_argument("--format", choices=("json", "text"), default="json")
     parser.add_argument("--max-output-chars", type=int, default=20000)
+    return parser
 
+
+def _execute_read_cli(args: argparse.Namespace) -> int:
+    data = read_file(
+        args.input,
+        summary=args.summary,
+        sheet=args.sheet,
+        cell_range=args.cell_range,
+        max_rows=args.max_rows,
+        offset=args.offset,
+        include_styles=args.include_styles,
+    )
+    protected_input = Path(data.get("resolved_file") or args.input)
+
+    if args.output is not None:
+        args.output = validate_delivery_output(args.output, protected_inputs=[protected_input])
+        if args.delivery and args.output.exists():
+            raise ValueError("Delivery output already exists; choose a new filename")
+
+    if args.format == "text":
+        text = _render_text(data)
+    elif args.output:
+        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    else:
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+    if 0 < args.max_output_chars < len(text) and not args.output:
+        raise ValueError(
+            f"Output ({len(text)} chars) exceeds --max-output-chars={args.max_output_chars}; "
+            "use --summary, --sheet, --range, smaller --max-rows, or process the full table via run_py.py"
+        )
+
+    if args.output:
+        _atomic_write_bytes(args.output, text.encode("utf-8"))
+        if args.delivery:
+            summary = finalize_delivery(args.output, [protected_input], status="read_exported")
+            summary["format"] = data["format"]
+            summary["output_written"] = True
+            print(json.dumps(summary, ensure_ascii=False))
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for safe spreadsheet inspection, extraction, and archiving."""
+    parser = _build_read_parser()
     args = parser.parse_args(argv)
     if args.check:
-        if args.input or args.output or args.delivery or args.summary or args.sheet or args.cell_range:
+        if any((args.input, args.output, args.delivery, args.summary, args.sheet, args.cell_range)):
             parser.error("--check requires a standalone call")
         return _check_reader()
 
@@ -646,44 +757,7 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--delivery requires -o")
 
     try:
-        data = read_file(
-            args.input,
-            summary=args.summary,
-            sheet=args.sheet,
-            cell_range=args.cell_range,
-            max_rows=args.max_rows,
-            offset=args.offset,
-            include_styles=args.include_styles,
-        )
-        protected_input = Path(data.get("resolved_file") or args.input)
-
-        if args.output is not None:
-            args.output = validate_delivery_output(args.output, protected_inputs=[protected_input])
-            if args.delivery and args.output.exists():
-                raise ValueError("Delivery output already exists; choose a new filename")
-
-        if args.format == "text":
-            text = _render_text(data)
-        elif args.output:
-            text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        else:
-            text = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
-        if args.max_output_chars > 0 and len(text) > args.max_output_chars and not args.output:
-            raise ValueError(
-                f"Output ({len(text)} chars) exceeds --max-output-chars={args.max_output_chars}; "
-                "use --summary, --sheet, --range, smaller --max-rows, or process the full table via run_py.py"
-            )
-
-        if args.output:
-            _atomic_write_bytes(args.output, text.encode("utf-8"))
-            if args.delivery:
-                summary = finalize_delivery(args.output, [protected_input], status="read_exported")
-                summary["format"] = data["format"]
-                summary["output_written"] = True
-                print(json.dumps(summary, ensure_ascii=False))
-        else:
-            sys.stdout.write(text)
-        return 0
+        return _execute_read_cli(args)
     except UnsupportedInputError as exc:
         if args.format == "json":
             print(json.dumps({"status": "unsupported", "message": str(exc)}, ensure_ascii=False))

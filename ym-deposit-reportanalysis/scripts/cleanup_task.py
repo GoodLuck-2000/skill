@@ -8,29 +8,33 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from controlled_cleanup import (
-    SCHEMA,
-    MAX_ENTRIES,
-    MAX_MANIFEST_BYTES,
-    MAX_FILE_BYTES,
-    OUTCOMES,
     ARCHIVE_STATUSES,
-    _parts,
-    _overlap,
-    _identity,
+    OUTCOMES,
     TaskFiles,
     _unique_object,
-    _valid_snapshot,
-    _validate,
-    plan_cleanup,
-    seal_cleanup,
-    _check_outputs,
     cleanup_task,
-    retire_cleanup_manifest,
     finalize_cleanup,
+    plan_cleanup,
+    retire_cleanup_manifest,
+    seal_cleanup,
 )
+
+__all__ = [
+    "ARCHIVE_STATUSES",
+    "OUTCOMES",
+    "TaskFiles",
+    "_unique_object",
+    "cleanup_task",
+    "finalize_cleanup",
+    "main",
+    "plan_cleanup",
+    "retire_cleanup_manifest",
+    "seal_cleanup",
+]
 
 
 def main(argv=None):
+    """CLI entrypoint for explicit plan/seal/clean task lifecycle actions."""
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     plan = commands.add_parser("plan")

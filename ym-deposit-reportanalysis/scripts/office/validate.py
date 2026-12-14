@@ -15,6 +15,7 @@ Auto-repair fixes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import shlex
 import sys
 import tempfile
@@ -48,7 +49,7 @@ def _unpack(package: Path, dest: Path):
     try:
         with zipfile.ZipFile(package, "r") as zf:
             safe_extract(zf, dest)
-    except Exception as e:  
+    except (OSError, zipfile.BadZipFile, zipfile.LargeZipFile, ValueError) as e:
         _fail(f"cannot unpack {package}: {e}")
 
 
@@ -59,12 +60,12 @@ def _has_tracked_changes(unpacked_dir: Path) -> bool:
     try:
         root = ET.parse(document).getroot()
     except (ET.ParseError, DefusedXmlException):
-        return False  
+        return False
     tracked = {f"{{{WORD_NS}}}ins", f"{{{WORD_NS}}}del"}
     return any(elem.tag in tracked for elem in root.iter())
 
 
-def main():
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Validate Office document XML files")
     parser.add_argument(
         "path",
@@ -76,12 +77,7 @@ def main():
         default=None,
         help="Path to original file (.docx/.pptx/.xlsx or .dotx/.potx/.xltx). If omitted, all XSD errors are reported and redlining validation is skipped.",
     )
-    parser.add_argument(
-        "-v",
-        "--verbose",
-        action="store_true",
-        help="Enable verbose output",
-    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable verbose output")
     parser.add_argument(
         "--auto-repair",
         action="store_true",
@@ -98,8 +94,91 @@ def main():
         "the run as redlining work and is not used to filter. Requires "
         "--original; docx only.",
     )
-    args = parser.parse_args()
+    return parser
 
+
+def _validate_original_arg(original_arg: str | None) -> Path | None:
+    if not original_arg:
+        return None
+    original_file = Path(original_arg)
+    if not original_file.is_file():
+        _fail(f"{original_file} is not a file")
+    if original_file.suffix.lower() not in OOXML_FAMILY:
+        _fail(f"{original_file} must be one of: {', '.join(sorted(OOXML_FAMILY))}")
+    with tempfile.TemporaryDirectory() as scratch:
+        _unpack(original_file, Path(scratch))
+    return original_file
+
+
+@contextlib.contextmanager
+def _temp_unpacked_dir():
+    with tempfile.TemporaryDirectory() as scratch:
+        yield Path(scratch)
+
+
+def _resolve_unpacked_dir(path: Path, stack: contextlib.ExitStack) -> tuple[Path, Path | None]:
+    if path.is_file() and path.suffix.lower() in OOXML_FAMILY:
+        unpacked_dir = stack.enter_context(_temp_unpacked_dir())
+        _unpack(path, unpacked_dir)
+        return unpacked_dir, path
+    if not path.is_dir():
+        _fail(f"{path} is not a directory or Office file")
+    return path, None
+
+
+def _build_validators(family: str, unpacked_dir: Path, original_file: Path | None, args) -> list:
+    if family == "docx":
+        validators = [DOCXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose)]
+        if args.author is not None:
+            validators.append(RedliningValidator(unpacked_dir, original_file, verbose=args.verbose))
+        elif original_file and _has_tracked_changes(unpacked_dir):
+            print(
+                "Note: this document has tracked changes; they were not "
+                "checked against the original (pass --author to check)."
+            )
+        return validators
+    if family == "pptx":
+        return [PPTXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose)]
+    if family == "xlsx":
+        exts = ", ".join(k for k, v in sorted(OOXML_FAMILY.items()) if v == "xlsx")
+        print(
+            f"No XSD schema validation is performed for xlsx-family files ({exts}). "
+            "For formula-error checking, use scripts/recalc.py instead."
+        )
+        sys.exit(0)
+    print(f"Error: Validation not supported for file type {family}")
+    sys.exit(1)
+
+
+def _apply_repairs(validators: list, unpacked_dir: Path, packed_file: Path | None, folders: list[str]) -> int:
+    total_repairs = sum(v.repair() for v in validators)
+    if total_repairs:
+        print(f"Auto-repaired {total_repairs} issue(s)")
+    if packed_file is None or not (total_repairs or folders):
+        return 0
+    try:
+        rezip(unpacked_dir, packed_file)
+    except OSError as e:
+        left = []
+        if total_repairs:
+            left.append(f"{total_repairs} repair(s) not saved")
+        if folders:
+            left.append(f"{_count(folders)} in its ZIP")
+        print(
+            f"Could not write {packed_file} ({e.strerror or e}): it is as it was, "
+            f"with {' and '.join(left)}. Run --auto-repair on a copy in a folder "
+            "you can write to."
+        )
+        return total_repairs
+    if folders:
+        print(f"Removed {_count(folders)} from the ZIP")
+    print(f"Wrote repaired file to {packed_file}")
+    return 0
+
+
+def main():
+    """CLI entry point for validating Office OOXML packages or unpacked directories."""
+    args = _build_parser().parse_args()
     if args.author is not None and not args.original:
         _fail("--author requires --original")
 
@@ -107,108 +186,38 @@ def main():
     if not path.exists():
         _fail(f"{path} does not exist")
 
-    original_file = None
-    if args.original:
-        original_file = Path(args.original)
-        if not original_file.is_file():
-            _fail(f"{original_file} is not a file")
-        if original_file.suffix.lower() not in OOXML_FAMILY:
-            _fail(f"{original_file} must be one of: {', '.join(sorted(OOXML_FAMILY))}")
-        with tempfile.TemporaryDirectory() as scratch:
-            _unpack(original_file, Path(scratch))
-
+    original_file = _validate_original_arg(args.original)
     family = OOXML_FAMILY.get((original_file or path).suffix.lower())
     if family is None:
         _fail(
             f"Cannot determine file type from {path}. Use --original or provide one of: {', '.join(sorted(OOXML_FAMILY))}."
         )
-
     if args.author is not None and family != "docx":
         _fail(f"--author only applies to docx files, not {family}")
 
-    packed_file = None
-    temp_dir_ctx = None
-    if path.is_file() and path.suffix.lower() in OOXML_FAMILY:
-        packed_file = path
-        temp_dir_ctx = tempfile.TemporaryDirectory()
-        unpacked_dir = Path(temp_dir_ctx.name)
-        _unpack(path, unpacked_dir)
-    else:
-        if not path.is_dir():
-            _fail(f"{path} is not a directory or Office file")
-        unpacked_dir = path
-
-    if family == "docx":
-        validators = [
-            DOCXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose),
-        ]
-        if args.author is not None:
-            validators.append(
-                RedliningValidator(unpacked_dir, original_file, verbose=args.verbose)
-            )
-        elif original_file and _has_tracked_changes(unpacked_dir):
+    with contextlib.ExitStack() as stack:
+        unpacked_dir, packed_file = _resolve_unpacked_dir(path, stack)
+        validators = _build_validators(family, unpacked_dir, original_file, args)
+        folders = folder_entries(packed_file) if packed_file is not None else []
+        unsaved_repairs = 0
+        if args.auto_repair:
+            unsaved_repairs = _apply_repairs(validators, unpacked_dir, packed_file, folders)
+        elif folders:
             print(
-                "Note: this document has tracked changes; they were not "
-                "checked against the original (pass --author to check)."
+                f"Note: {_count(folders)} in the ZIP. Such files have failed to open or co-edit "
+                f"through a cloud service. Remove them: zip -dq {_as_argument(packed_file)} '*/'"
             )
-    elif family == "pptx":
-        validators = [
-            PPTXSchemaValidator(unpacked_dir, original_file, verbose=args.verbose),
-        ]
-    elif family == "xlsx":
-        exts = ", ".join(k for k, v in sorted(OOXML_FAMILY.items()) if v == "xlsx")
-        print(
-            f"No XSD schema validation is performed for xlsx-family files ({exts}). "
-            "For formula-error checking, use scripts/recalc.py instead."
-        )
-        sys.exit(0)
-    else:
-        print(f"Error: Validation not supported for file type {family}")
-        sys.exit(1)
 
-    folders = folder_entries(packed_file) if packed_file is not None else []
-
-    unsaved_repairs = 0
-    if args.auto_repair:
-        total_repairs = sum(v.repair() for v in validators)
-        if total_repairs:
-            print(f"Auto-repaired {total_repairs} issue(s)")
-        if packed_file is not None and (total_repairs or folders):
-            try:
-                rezip(unpacked_dir, packed_file)
-            except OSError as e:
-                unsaved_repairs = total_repairs
-                left = []
-                if total_repairs:
-                    left.append(f"{total_repairs} repair(s) not saved")
-                if folders:
-                    left.append(f"{_count(folders)} in its ZIP")
-                print(f"Could not write {packed_file} ({e.strerror or e}): it is as it was, "
-                      f"with {' and '.join(left)}. Run --auto-repair on a copy in a folder "
-                      "you can write to.")
-            else:
-                if folders:
-                    print(f"Removed {_count(folders)} from the ZIP")
-                print(f"Wrote repaired file to {packed_file}")
-    elif folders:
-        print(
-            f"Note: {_count(folders)} in the ZIP. Such files have failed to open or co-edit "
-            f"through a cloud service. Remove them: zip -dq {_as_argument(packed_file)} '*/'"
-        )
-
-    success = all([v.validate() for v in validators])
-
-    if unsaved_repairs:
-        print(f"FAILED - {packed_file} was not rewritten and still has the {unsaved_repairs} "
-              "issue(s) repaired above; the checks ran on a repaired copy")
-        success = False
-
-    if temp_dir_ctx is not None:
-        temp_dir_ctx.cleanup()
+        success = all(v.validate() for v in validators)
+        if unsaved_repairs:
+            print(
+                f"FAILED - {packed_file} was not rewritten and still has the {unsaved_repairs} "
+                "issue(s) repaired above; the checks ran on a repaired copy"
+            )
+            success = False
 
     if success:
         print("All validations PASSED!")
-
     sys.exit(0 if success else 1)
 
 

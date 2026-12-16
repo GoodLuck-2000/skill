@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import builtins
 from contextlib import redirect_stdout
 import errno
@@ -20,7 +21,9 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.append(_SCRIPTS_DIR)
 
 from _bootstrap import bootstrap  # pylint: disable=wrong-import-position
+from _et_compat import COMPAT_EXCEL_SUFFIXES, WPS_EXCEL_SUFFIXES, PreparedETWorkbook, prepare_et_workbook, rebuild_ooxml_et_via_xml_fallback  # pylint: disable=wrong-import-position
 from xlsx_delivery import (  # pylint: disable=wrong-import-position
+    EXCEL_SUFFIXES,
     host_desktop_path_hint,
     register_runtime_input,
     reject_windows_or_parent_path,
@@ -29,11 +32,13 @@ from xlsx_delivery import (  # pylint: disable=wrong-import-position
 
 bootstrap()
 
-_EXCEL_EXTENSIONS = frozenset({".xlsx", ".xlsm", ".xltx", ".xls"})
+_EXCEL_EXTENSIONS = frozenset({".xlsx", ".xlsm", ".xltx", ".xls", ".et", ".ett"})
 _PREEXISTING_EXCEL_FILES: set[Path] = set()
 _OPENED_EXCEL_SOURCES: set[Path] = set()
 _CREATED_EXCEL_IN_PROCESS: set[Path] = set()
 _PATCHED_REFS: dict[str, object] = {}
+_ET_PROCESS_CACHE: dict[tuple[Path, int, int], PreparedETWorkbook] = {}
+_ET_ATEXIT_REGISTERED = False
 
 _TEMP_SUBDIR_NAMES = ("tmp", ".tmp", "temp", "_tmp", "scratch")
 _CONTAINER_PREFIXES = ("workspace", "agent-workspace", "sandbox", "app")
@@ -95,7 +100,8 @@ def _snapshot_preexisting_excel_files(cwd: Path) -> None:
 
 
 def _raise_inplace_overwrite_error(target_abs: Path, via: str) -> None:
-    suggested = f"{target_abs.stem}_已填充{target_abs.suffix or '.xlsx'}"
+    suf = target_abs.suffix if target_abs.suffix.lower() in EXCEL_SUFFIXES else ".xlsx"
+    suggested = f"{target_abs.stem}_已填充{suf}"
     raise PermissionError(
         f"Refusing in-place overwrite of uploaded/existing workbook {target_abs.name!r} via {via}: "
         "uploaded templates and data sources in ./ must stay untouched. "
@@ -219,40 +225,127 @@ def _patch_worksheet_compat(ws_cls, ro_cls) -> None:
     ro_cls.__getitem__ = _safe_getitem
 
 
+def _cleanup_et_cache() -> None:
+    for prep in list(_ET_PROCESS_CACHE.values()):
+        prep.cleanup()
+    _ET_PROCESS_CACHE.clear()
+
+
+def _materialize_et_cached(resolved_path: Path) -> PreparedETWorkbook:
+    global _ET_ATEXIT_REGISTERED  # pylint: disable=global-statement
+    if not _ET_ATEXIT_REGISTERED:
+        atexit.register(_cleanup_et_cache)
+        _ET_ATEXIT_REGISTERED = True
+    stat_res = resolved_path.stat()
+    key = (resolved_path, stat_res.st_mtime_ns, stat_res.st_size)
+    cached = _ET_PROCESS_CACHE.get(key)
+    if cached is not None and cached.path.is_file():
+        return cached
+    prep = prepare_et_workbook(resolved_path, for_edit=False)
+    _ET_PROCESS_CACHE[key] = prep
+    return prep
+
+
+def _resolve_existing_workbook_path(filename):
+    if not isinstance(filename, (str, os.PathLike)):
+        return filename, None
+    try:
+        cand_exists = Path(filename).exists()
+    except OSError:
+        cand_exists = True
+    actual = filename
+    if not cand_exists:
+        try:
+            resolved, resolved_label = resolve_task_input_path(filename, "workbook")
+            if resolved_label is not None and resolved.is_file():
+                actual = resolved
+        except ValueError:
+            pass
+    return actual, _resolve_abs_for_guard(actual)
+
+
 def _patch_load_workbook(openpyxl_mod, xl_reader) -> None:
     orig_load = getattr(openpyxl_mod, "load_workbook", None)
     if orig_load is None or orig_load is _PATCHED_REFS.get("load_workbook"):
         return
 
     def _safe_load_workbook(filename, *args, **kwargs):
-        actual_filename = filename
-        if isinstance(filename, (str, os.PathLike)):
+        actual_filename, orig_abs = _resolve_existing_workbook_path(filename)
+        load_target = actual_filename
+        lossy_et = False
+        prep_ref = None
+        if orig_abs is not None and orig_abs.suffix.lower() in COMPAT_EXCEL_SUFFIXES and orig_abs.is_file():
+            prep_ref = _materialize_et_cached(orig_abs)
+            load_target = prep_ref.path
+            lossy_et = prep_ref.lossy
+        try:
+            wb = orig_load(load_target, *args, **kwargs)
+        except Exception:
+            if prep_ref is not None and prep_ref.kind == "ooxml_zip":
+                rebuilt = rebuild_ooxml_et_via_xml_fallback(orig_abs, prep_ref.path)
+                if rebuilt is not None:
+                    _ET_PROCESS_CACHE[(orig_abs, "xml_rebuild")] = rebuilt
+                    lossy_et = True
+                    wb = orig_load(rebuilt.path, *args, **kwargs)
+                else:
+                    raise
+            else:
+                raise
+        if orig_abs is not None and orig_abs not in _CREATED_EXCEL_IN_PROCESS and orig_abs.is_file():
+            _OPENED_EXCEL_SOURCES.add(orig_abs)
+            register_runtime_input(orig_abs)
             try:
-                cand_exists = Path(filename).exists()
-            except OSError:
-                cand_exists = True
-            if not cand_exists:
-                try:
-                    resolved, resolved_label = resolve_task_input_path(filename, "workbook")
-                    if resolved_label is not None and resolved.is_file():
-                        actual_filename = resolved
-                except ValueError:
-                    pass
-        wb = orig_load(actual_filename, *args, **kwargs)
-        if isinstance(actual_filename, (str, os.PathLike)):
-            loaded_abs = _resolve_abs_for_guard(actual_filename)
-            if loaded_abs is not None and loaded_abs not in _CREATED_EXCEL_IN_PROCESS and loaded_abs.is_file():
-                _OPENED_EXCEL_SOURCES.add(loaded_abs)
-                register_runtime_input(loaded_abs)
-                try:
-                    setattr(wb, "_xlsx_source_path", loaded_abs)
-                except (AttributeError, TypeError):
-                    pass
+                setattr(wb, "_xlsx_source_path", orig_abs)
+                if lossy_et:
+                    setattr(wb, "_et_lossy_conversion", True)
+            except (AttributeError, TypeError):
+                pass
         return wb
 
     _PATCHED_REFS["load_workbook"] = _safe_load_workbook
     openpyxl_mod.load_workbook = _safe_load_workbook
     xl_reader.load_workbook = _safe_load_workbook
+
+
+def _patch_pandas_read_excel() -> None:
+    try:
+        pd_mod = importlib.import_module("pandas")
+    except (ImportError, OSError):
+        return
+    orig_read = getattr(pd_mod, "read_excel", None)
+    if orig_read is None or orig_read is _PATCHED_REFS.get("pd_read_excel"):
+        return
+
+    def _safe_read_excel(*args, **kwargs):
+        io_arg = args[0] if args else kwargs.get("io")
+        actual_io, orig_abs = _resolve_existing_workbook_path(io_arg)
+        new_args = args
+        if orig_abs is not None and orig_abs.is_file():
+            _OPENED_EXCEL_SOURCES.add(orig_abs)
+            register_runtime_input(orig_abs)
+            replacement = actual_io
+            if orig_abs.suffix.lower() in COMPAT_EXCEL_SUFFIXES:
+                replacement = str(_materialize_et_cached(orig_abs).path)
+            if args:
+                new_args = (replacement, *args[1:])
+            elif "io" in kwargs:
+                kwargs = {**kwargs, "io": replacement}
+        try:
+            return orig_read(*new_args, **kwargs)
+        except Exception:
+            if orig_abs is not None and orig_abs.suffix.lower() in COMPAT_EXCEL_SUFFIXES and orig_abs.is_file():
+                prep_ref = _materialize_et_cached(orig_abs)
+                if prep_ref.kind == "ooxml_zip":
+                    rebuilt = rebuild_ooxml_et_via_xml_fallback(orig_abs, prep_ref.path)
+                    if rebuilt is not None:
+                        _ET_PROCESS_CACHE[(orig_abs, "xml_rebuild")] = rebuilt
+                        fb_args = (str(rebuilt.path), *args[1:]) if args else new_args
+                        fb_kwargs = {**kwargs, "io": str(rebuilt.path)} if (not args and "io" in kwargs) else kwargs
+                        return orig_read(*fb_args, **fb_kwargs)
+            raise
+
+    _PATCHED_REFS["pd_read_excel"] = _safe_read_excel
+    pd_mod.read_excel = _safe_read_excel
 
 
 def _patch_workbook_save(workbook_cls) -> None:
@@ -320,6 +413,12 @@ def _patch_openpyxl_chartsheet() -> None:
     _patch_load_workbook(mods["openpyxl"], mods["xl_reader"])
     _patch_workbook_save(mods["Workbook"])
     _patch_chartsheet_reader(mods["xl_reader"], mods)
+
+
+def _apply_runtime_patches() -> None:
+    _patch_read_open()
+    _patch_openpyxl_chartsheet()
+    _patch_pandas_read_excel()
 
 
 def _resolve_path_safe(raw: str) -> Path | None:
@@ -770,45 +869,47 @@ def main(argv: list[str] | None = None) -> int:
     cwd = Path.cwd().resolve()
     _configure_sys_path(cwd)
     _snapshot_preexisting_excel_files(cwd)
-    _patch_read_open()
-    _patch_openpyxl_chartsheet()
+    _apply_runtime_patches()
 
-    if args[0] == "-c":
-        if len(args) < 2:
-            sys.stderr.write("run_py error: -c requires an inline Python code string\n")
-            return 2
-        return _exec_inline_source(args[1], "<run_py -c>", "-c", args[2:], cwd)
-
-    if args[0] == "-":
-        return _exec_inline_source(sys.stdin.read(), "<run_py stdin>", "-", args[1:], cwd)
-
-    script_arg, *rest = args
     try:
-        target = _discover_script_path(script_arg, cwd)
-        if target.suffix.lower() != ".py":
-            raise ValueError(f"Target must be a .py file: {script_arg!r}")
-    except ValueError as exc:
-        sys.stderr.write(f"run_py error: {exc}\n")
-        return 2
+        if args[0] == "-c":
+            if len(args) < 2:
+                sys.stderr.write("run_py error: -c requires an inline Python code string\n")
+                return 2
+            return _exec_inline_source(args[1], "<run_py -c>", "-c", args[2:], cwd)
 
-    _configure_sys_path(cwd, target.parent)
-    sys.argv = [str(target), *rest]
+        if args[0] == "-":
+            return _exec_inline_source(sys.stdin.read(), "<run_py stdin>", "-", args[1:], cwd)
 
-    def _run_file() -> int:
+        script_arg, *rest = args
         try:
-            runpy.run_path(str(target), run_name="__main__")
-        except SystemExit as exc:
-            return _handle_system_exit(exc)
-        except SyntaxError as exc:
-            traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
-            sys.stderr.write(_syntax_error_hint(exc))
-            return 1
-        except ImportError as exc:
-            _emit_partial_import_hint(exc, cwd, target.parent)
-            raise
-        return 0
+            target = _discover_script_path(script_arg, cwd)
+            if target.suffix.lower() != ".py":
+                raise ValueError(f"Target must be a .py file: {script_arg!r}")
+        except ValueError as exc:
+            sys.stderr.write(f"run_py error: {exc}\n")
+            return 2
 
-    return _emit_with_stdout_cap(_run_file)
+        _configure_sys_path(cwd, target.parent)
+        sys.argv = [str(target), *rest]
+
+        def _run_file() -> int:
+            try:
+                runpy.run_path(str(target), run_name="__main__")
+            except SystemExit as exc:
+                return _handle_system_exit(exc)
+            except SyntaxError as exc:
+                traceback.print_exception(type(exc), exc, exc.__traceback__, file=sys.stderr)
+                sys.stderr.write(_syntax_error_hint(exc))
+                return 1
+            except ImportError as exc:
+                _emit_partial_import_hint(exc, cwd, target.parent)
+                raise
+            return 0
+
+        return _emit_with_stdout_cap(_run_file)
+    finally:
+        _cleanup_et_cache()
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ def check_runtime(*, require_openpyxl: bool = True, require_soffice: bool = Fals
         if require_openpyxl:
             checks_passed = False
 
-    for pkg in ("pandas", "defusedxml", "markitdown"):
+    for pkg in ("pandas", "defusedxml", "markitdown", "xlrd", "python_calamine"):
         spec = importlib.util.find_spec(pkg)
         print(f"{pkg}={'available' if spec is not None else 'missing'}")
 

@@ -563,6 +563,8 @@ def render_workbook(config: dict, dest_path: Path) -> list[str]:
     for idx, sheet_cfg in enumerate(config["sheets"]):
         _render_single_sheet(wb, (idx, sheet_cfg), context)
 
+    if getattr(wb, "calculation", None) is not None:
+        wb.calculation.fullCalcOnLoad = True
     wb.save(dest_path)
     wb.close()
     return context["protected_sources"]

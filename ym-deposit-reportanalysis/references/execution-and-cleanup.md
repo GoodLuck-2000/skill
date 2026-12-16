@@ -21,7 +21,7 @@
 
 1. **0-to-1 规范渲染 (`render_xlsx.py`) / 标准新建 (`run_xlsx_task.py create`)**：按 `corporate_blue` 视觉规范生成，自动调用 `autofit_xlsx.py` 与 `recalc_audit.py`，原子发布至 `./<裸文件名>` 并强制归档（自动保护配置与 `data_source` 原件）；多 Sheet 复杂图表亦可走 `run_xlsx_task.py create`。
 2. **原格式无损修改 / 模板填充 (`edit_xlsx.py`) / 受控修改 (`run_xlsx_task.py edit`)**：100% 保留原文件样式、公式、图表与合并单元格，只改目标值或克隆行样式（自动解析合并单元格主格、安全移位下方合并区），过 `recalc_audit.py` 后原子发布并强制归档；`run_xlsx_task.py edit` 额外提供 `xl/drawings/` 形状与 `xl/slicers/` 阻断保护。
-3. **格式转换 (`run_xlsx_task.py convert`)**：支持 `.csv`/`.tsv` 与 `.xlsx`/`.xltx` 互转，保护源文件，自动校验与归档。
+3. **格式转换 (`run_xlsx_task.py convert`)**：支持 `.csv`/`.tsv`、`.et`/`.ett` 与 `.xlsx`/`.xltx` 转换（输入 `.et`/`.ett` 统一交付 `.xlsx`/`.xltx`/`.csv`/`.tsv`），保护源文件，自动校验与归档。
 4. **自定义 Python 脚本执行与交付 (`run_py.py` + `xlsx_delivery` API 或 `run_xlsx_task.py deliver`)**：
    - 在 `./` 编写的自定义提取/核算脚本（如 `./extract_cohort_data.py`），**禁止裸写 `from _bootstrap import bootstrap`**（当前目录没有 `_bootstrap.py`），统一通过 `run_py.py` 启动以自动加载 `<skill-root>/scripts` 与沙箱 `os.uname()` 防护：`".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/run_py.py" "./extract_cohort_data.py"`。
    - 复杂存款口径核算与多表模板填报脚本，**严禁**直接调用 `wb.save("最终.xlsx")` 或 `df.to_excel()` 结束任务。
@@ -81,5 +81,5 @@
    - **退出码 `0`**：主业务完成，但仍须检查回执 JSON 中的 `archive_status`（是否为 `success`）和 `recalc.total_errors`（是否为 `0`）。
    - **退出码 `1`**：可能是环境检查失败（`environment_failed`）、JSON/规格校验失败、公式重算报错（`recalc_failed` / 公式错误）、输入保护拦截，或单独调用 `archive_delivery.py` 时归档失败（此时仍核对主文件是否已发布）。先读完整 JSON 错误字段定位原因后再修正，勿盲目重跑。
    - **退出码 `3`**：主文件已发布且归档已执行，但 `cleanup_incomplete` 或 `archive_status=partial`。读取 `cleanup` 与 `warnings` 仅清理残余或重试归档，**严禁重新生成覆盖主文件**。
-4. **`/large_tool_results/` 大结果读取**：必须使用宿主 `read_file` 工具分段读取，严禁使用 Shell `cat` 或 Python 读取（**注意：`read_file` 仅限此路径与 `.md` 参考文档，严禁对任何 `.xlsx`/`.xlsm`/`.xltx`/`.xls`/`.csv`/`.tsv` 等数据文件调用 `read_file`**）。
+4. **`/large_tool_results/` 大结果读取**：必须使用宿主 `read_file` 工具分段读取，严禁使用 Shell `cat` 或 Python 读取（**注意：`read_file` 仅限此路径与 `.md` 参考文档，严禁对任何 `.xlsx`/`.xlsm`/`.xltx`/`.et`/`.ett`/`.xls`/`.csv`/`.tsv` 等数据文件调用 `read_file`**）。
 5. **依赖与报错边界（3 次上限熔断）**：若提示缺少 `openpyxl`/`pandas`/`defusedxml` 或解释器不存在，按 `environmental_testing.py --check` 确认用 `.venv/bin/python3`（`.venv/bin/python` 或容器 `python3`）加 `-I -B` 执行；**严禁私自 `pip` 安装，也严禁反复执行 `ls /opt/python/... | grep ...` 翻找系统目录**。同一命令或同一报错**最多重试 3 次**，超过 3 次仍失败立即停止并向用户如实报告缺失/阻塞信息。

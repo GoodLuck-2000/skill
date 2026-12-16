@@ -20,11 +20,13 @@ if __package__ in (None, ""):
 
 # pylint: disable=wrong-import-position
 from _bootstrap import bootstrap, require_package
+from _et_compat import COMPAT_EXCEL_SUFFIXES, WPS_EXCEL_SUFFIXES, prepare_et_workbook
 from _xlsx_spec import (
     ASSUMPTION_FILL_COLOR,
     EXCEL_SUFFIXES,
     FINANCIAL_COLORS,
     SPREADSHEET_SUFFIXES,
+    SUPPORTED_EXCEL_INPUT_SUFFIXES,
     TABULAR_SUFFIXES,
     _EXCEL_ERROR_TOKENS,
     build_workbook_from_spec,
@@ -43,6 +45,7 @@ from archive_delivery import (
 from artifact_files import (
     _paths_alias,
     host_desktop_path_hint,
+    normalize_punctuation_name,
     reject_windows_or_parent_path,
 )
 from autofit_xlsx import autofit_workbook, autofit_workbook_file
@@ -57,7 +60,9 @@ __all__ = [
     "EXCEL_SUFFIXES",
     "FINANCIAL_COLORS",
     "SPREADSHEET_SUFFIXES",
+    "SUPPORTED_EXCEL_INPUT_SUFFIXES",
     "TABULAR_SUFFIXES",
+    "WPS_EXCEL_SUFFIXES",
     "build_workbook_from_spec",
     "coerce_tabular_cell",
     "convert_spreadsheet_delivery",
@@ -119,8 +124,12 @@ def _validate_kwargs(kwargs: dict, allowed: frozenset[str], func_name: str) -> N
 
 def _collect_inherited_errors(source_path: Path) -> set[str]:
     """Read pre-existing error cell coordinates from an uploaded workbook."""
-    if source_path.suffix.lower() not in EXCEL_SUFFIXES:
+    suf = source_path.suffix.lower()
+    if suf not in SUPPORTED_EXCEL_INPUT_SUFFIXES:
         return set()
+    if suf in COMPAT_EXCEL_SUFFIXES:
+        with prepare_et_workbook(source_path, for_edit=False) as prep:
+            return _collect_inherited_errors(prep.path)
     openpyxl = require_package("openpyxl")
     get_column_letter = require_package("openpyxl.utils", package_name="openpyxl").get_column_letter
 
@@ -414,7 +423,8 @@ def ensure_safe_new_output(
 ) -> Path:
     """Refuse overwriting any protected input/template or already-existing file in ./."""
     out = Path(output_path)
-    suggested = f"{out.stem}_已填充{out.suffix or '.xlsx'}"
+    out_suf = out.suffix if out.suffix.lower() in EXCEL_SUFFIXES else ".xlsx"
+    suggested = f"{out.stem}_已填充{out_suf}"
     if any(_safe_same_path(out, Path(p)) for p in (protected_inputs or ())):
         raise ValueError(
             f"Output path {out.as_posix()!r} must not overwrite input/template file; "
@@ -537,17 +547,18 @@ def _convert_tabular_source(
 
 
 def _write_converted_xlsx_copy(
-    source_path: Path, output_path: Path, protected: list[Path], options: dict
+    source_path: Path, output_path: Path, protected: list[Path], options: dict, *, load_path: Path | None = None
 ) -> dict:
-    src_suf, dst_suf = source_path.suffix.lower(), output_path.suffix.lower()
+    effective = load_path or source_path
+    src_suf, dst_suf = effective.suffix.lower(), output_path.suffix.lower()
     staged = _new_stage_temp(dst_suf)
     try:
         wb_edit = require_package("openpyxl").load_workbook(
-            source_path, keep_vba=(src_suf == ".xlsm" and dst_suf == ".xlsm")
+            effective, keep_vba=(src_suf == ".xlsm" and dst_suf == ".xlsm")
         )
-        if dst_suf == ".xltx":
-            wb_edit.template = True
+        wb_edit.template = dst_suf == ".xltx"
         wb_edit.save(staged)
+        wb_edit.close()
         return _publish_and_archive(
             staged,
             output_path.name,
@@ -566,10 +577,11 @@ def _write_converted_xlsx_copy(
 
 
 def _convert_excel_source(
-    source_path: Path, output_path: Path, protected: list[Path], options: dict
+    source_path: Path, output_path: Path, protected: list[Path], options: dict, *, load_path: Path | None = None
 ) -> dict:
+    effective = load_path or source_path
     if output_path.suffix.lower() in TABULAR_SUFFIXES:
-        wb = require_package("openpyxl").load_workbook(source_path, data_only=True, read_only=True)
+        wb = require_package("openpyxl").load_workbook(effective, data_only=True, read_only=True)
         try:
             all_rows = [[cell.value for cell in row] for row in wb.active.iter_rows()]
         finally:
@@ -584,7 +596,7 @@ def _convert_excel_source(
         return create_workbook_delivery(
             spec, output_path.name, protected_inputs=protected, recalc=False, auto_version=False
         )
-    return _write_converted_xlsx_copy(source_path, output_path, protected, options)
+    return _write_converted_xlsx_copy(source_path, output_path, protected, options, load_path=effective)
 
 
 def _prepare_conversion_paths(source: str | Path, output: str | Path, options: dict) -> tuple[Path, Path, list[Path]]:
@@ -593,19 +605,23 @@ def _prepare_conversion_paths(source: str | Path, output: str | Path, options: d
     protected, _ = _merge_protected_inputs(options.get("protected_inputs", ()), source_path=source_path)
     output_path = _resolve_target_output(output, protected, bool(options.get("auto_version", False)))
     src_suf, dst_suf = source_path.suffix.lower(), output_path.suffix.lower()
-    if src_suf not in SPREADSHEET_SUFFIXES or dst_suf not in SPREADSHEET_SUFFIXES:
+    if src_suf not in (SPREADSHEET_SUFFIXES | COMPAT_EXCEL_SUFFIXES) or dst_suf not in SPREADSHEET_SUFFIXES:
         raise ValueError(f"Unsupported conversion: {src_suf} -> {dst_suf}")
     return source_path, output_path, protected
 
 
 def convert_spreadsheet_delivery(source: str | Path, output: str | Path, **options) -> dict:
-    """Convert between .csv/.tsv and .xlsx/.xltx, publish to ./, and automatically archive."""
+    """Convert between .csv/.tsv, .et/.ett, and .xlsx/.xltx, publish to ./, and automatically archive."""
     _validate_kwargs(options, _CONVERT_OPTION_KEYS, "convert_spreadsheet_delivery")
     source_path, output_path, protected = _prepare_conversion_paths(source, output, options)
-    if source_path.suffix.lower() in TABULAR_SUFFIXES:
+    src_suf = source_path.suffix.lower()
+    if src_suf in TABULAR_SUFFIXES:
         return _convert_tabular_source(
-            source_path, source_path.suffix.lower(), output_path.name, protected, options
+            source_path, src_suf, output_path.name, protected, options
         )
+    if src_suf in COMPAT_EXCEL_SUFFIXES:
+        with prepare_et_workbook(source_path, for_edit=False) as prep:
+            return _convert_excel_source(source_path, output_path, protected, options, load_path=prep.path)
     return _convert_excel_source(source_path, output_path, protected, options)
 
 
@@ -620,8 +636,11 @@ def save_workbook_delivery(wb, output: str | Path, **options) -> dict:
         raise ValueError(f"Workbook output must end with .xlsx, .xlsm, or .xltx: {output_path.name}")
     staged = _new_stage_temp(output_path.suffix)
     try:
+        wb.template = output_path.suffix.lower() == ".xltx"
         if bool(options.get("autofit", True)):
             autofit_workbook(wb, only_widen=True, respect_existing_wrap=True)
+        if getattr(wb, "calculation", None) is not None:
+            wb.calculation.fullCalcOnLoad = True
         wb.save(staged)
         return _publish_and_archive(
             staged,
@@ -802,34 +821,7 @@ def load_cli_json_arg(
     return json.loads(path.read_text(encoding="utf-8")), arg
 
 
-_PUNCTUATION_TRANSLATION = str.maketrans({
-    "“": '"',
-    "”": '"',
-    "‘": "'",
-    "’": "'",
-    "（": "(",
-    "）": ")",
-    "【": "[",
-    "】": "]",
-    "［": "[",
-    "］": "]",
-    "｛": "{",
-    "｝": "}",
-    "，": ",",
-    "：": ":",
-    "；": ";",
-    "！": "!",
-    "？": "?",
-    "—": "-",
-    "–": "-",
-    "\u3000": " ",
-    "\u00a0": " ",
-})
-
-
-def normalize_punctuation_name(name: str) -> str:
-    """Normalize Chinese/full-width punctuation in filenames and sheet names to ASCII equivalents."""
-    return name.translate(_PUNCTUATION_TRANSLATION)
+# Note: normalize_punctuation_name lives in artifact_files.py and is re-exported above.
 
 
 def resolve_task_input_path(path_arg: str | Path, label: str = "file") -> tuple[Path, str | None]:
@@ -918,15 +910,19 @@ def load_data_source(source_path: str | Path) -> list[list[object]]:
 
 def _attempt_bare_archive(output_arg: str | Path, protected: list[Path], status: str) -> dict:
     raw_str = os.fspath(output_arg)
+    candidate = raw_str
+    if isinstance(candidate, str):
+        while candidate.startswith("./") or candidate.startswith(".\\"):
+            candidate = candidate[2:]
     is_bare_task_file = (
-        isinstance(raw_str, str)
-        and bool(raw_str)
-        and "/" not in raw_str
-        and "\\" not in raw_str
-        and raw_str not in (".", "..")
+        isinstance(candidate, str)
+        and bool(candidate)
+        and "/" not in candidate
+        and "\\" not in candidate
+        and candidate not in (".", "..")
     )
     if is_bare_task_file:
-        return finalize_delivery(Path(raw_str), protected, status=status)
+        return finalize_delivery(Path(candidate), protected, status=status)
     return {
         "archive_contract": "archive-delivery-v2",
         "archive_status": "failed",

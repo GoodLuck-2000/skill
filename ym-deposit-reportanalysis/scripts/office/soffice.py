@@ -35,6 +35,11 @@ except ImportError:
     _DEFUSED_ET = None
 
 
+def find_soffice_binary() -> str | None:
+    """Locate an executable LibreOffice binary (`soffice` or `libreoffice`)."""
+    return shutil.which("soffice") or shutil.which("libreoffice")
+
+
 def get_soffice_env() -> dict:
     """Return environment dictionary configured for sandboxed LibreOffice execution."""
     env = os.environ.copy()
@@ -57,7 +62,10 @@ def _safe_temp_dir(prefix: str):
 
 
 def run_soffice(args: Iterable[str], **kwargs) -> subprocess.CompletedProcess:
-    """Invoke headless soffice with isolated user profile and sanitized external links."""
+    """Invoke headless soffice/libreoffice with isolated user profile and sanitized external links."""
+    binary = find_soffice_binary()
+    if not binary:
+        raise FileNotFoundError("Neither 'soffice' nor 'libreoffice' was found on PATH")
     args = list(args)
     check = bool(kwargs.pop("check", False))
     with contextlib.ExitStack() as stack:
@@ -67,8 +75,7 @@ def run_soffice(args: Iterable[str], **kwargs) -> subprocess.CompletedProcess:
         if _draws_the_document(args):
             copies = Path(stack.enter_context(_safe_temp_dir("lo_input_")))
             args = [_without_outside_links(str(a), copies / str(i)) for i, a in enumerate(args)]
-        return subprocess.run(["soffice"] + args, env=get_soffice_env(), check=check, **kwargs)
-
+        return subprocess.run([binary] + args, env=get_soffice_env(), check=check, **kwargs)
 
 
 _SHIM_SO = Path(tempfile.gettempdir()) / "lo_socket_shim.so"
@@ -114,7 +121,6 @@ def _cut_outside_links(rels: bytes) -> bytes | None:
 
 
 def _without_outside_links(arg: str, folder: Path) -> str:
-
     if not os.path.isfile(arg) or not zipfile.is_zipfile(arg):
         return arg
     with open(arg, "rb") as file:
@@ -164,16 +170,27 @@ def _ensure_shim() -> Path:
     if _SHIM_SO.exists():
         return _SHIM_SO
 
-    src = Path(tempfile.gettempdir()) / "lo_socket_shim.c"
-    src.write_text(_SHIM_SOURCE, encoding="utf-8")
-    subprocess.run(
-        ["gcc", "-shared", "-fPIC", "-o", str(_SHIM_SO), str(src), "-ldl"],
-        check=True,
-        capture_output=True,
-    )
-    src.unlink()
-    return _SHIM_SO
+    gcc_bin = shutil.which("gcc")
+    if not gcc_bin:
+        raise RuntimeError("AF_UNIX socket shim required for LibreOffice, but 'gcc' is unavailable in this sandbox")
 
+    src = Path(tempfile.gettempdir()) / "lo_socket_shim.c"
+    try:
+        src.write_text(_SHIM_SOURCE, encoding="utf-8")
+        subprocess.run(
+            [gcc_bin, "-shared", "-fPIC", "-o", str(_SHIM_SO), str(src), "-ldl"],
+            check=True,
+            capture_output=True,
+        )
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Failed to build LibreOffice AF_UNIX socket shim: {exc}") from exc
+    finally:
+        if src.exists():
+            try:
+                src.unlink()
+            except OSError:
+                pass
+    return _SHIM_SO
 
 
 _SHIM_SOURCE = r"""
@@ -284,7 +301,6 @@ int close(int fd) {
     return real_close(fd);
 }
 """
-
 
 
 if __name__ == "__main__":

@@ -24,6 +24,10 @@ bootstrap()
 EXCEL_ERRORS = ("#REF!", "#DIV/0!", "#VALUE!", "#NAME?", "#N/A", "#NUM!", "#NULL!")
 _NUMERIC_TEXT_RE = re.compile(r"^-?\d+(?:\.\d+)?$")
 _LITERAL_DIV0_RE = re.compile(r"/\s*0(?:\.0+)?(?![.\d])")
+_FORBIDDEN_FUNC_RE = re.compile(r"(?<![A-Za-z0-9_.])(?:_xlfn\.)?(XLOOKUP|XMATCH|SORT|FILTER|UNIQUE|SEQUENCE)\s*\(", re.IGNORECASE)
+_XLFN_REQUIRED_RE = re.compile(r"(?<![A-Za-z0-9_.])(TEXTJOIN|CONCAT|IFS|SWITCH|MAXIFS|MINIFS)\s*\(", re.IGNORECASE)
+_QUOTED_SHEET_REF_RE = re.compile(r"'((?:[^']|'')+)'!")
+_PLAIN_SHEET_REF_RE = re.compile(r"""(?<![A-Za-z0-9_.'"\[\]])([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff]*)!""")
 _MAX_TEXT_NUMBER_WARNINGS = 15
 
 
@@ -109,6 +113,33 @@ def _build_val_grid(ws_val) -> dict[tuple[int, int], object]:
     return grid
 
 
+def _check_static_formula_error(formula: str, valid_sheets_cf: set[str]) -> tuple[str, str] | None:
+    stripped = re.sub(r'"(?:""|[^"])*"', " ", formula)
+    if stripped.count("(") != stripped.count(")"):
+        return "#VALUE!", "unbalanced parentheses in formula"
+    if _LITERAL_DIV0_RE.search(stripped):
+        return "#DIV/0!", "literal division by zero"
+    forb = _FORBIDDEN_FUNC_RE.search(stripped)
+    if forb:
+        return "#NAME?", f"forbidden modern function {forb.group(1).upper()}"
+    xlfn = _XLFN_REQUIRED_RE.search(stripped)
+    if xlfn:
+        return "#NAME?", f"post-2007 function {xlfn.group(1).upper()} missing _xlfn. prefix"
+    if valid_sheets_cf:
+        for m in _QUOTED_SHEET_REF_RE.finditer(stripped):
+            ref_name = m.group(1).replace("''", "'")
+            if "[" in ref_name and "]" in ref_name:
+                continue  # external workbook reference
+            if ref_name.casefold() not in valid_sheets_cf:
+                return "#REF!", f"referenced worksheet {ref_name!r} does not exist"
+        no_quoted = _QUOTED_SHEET_REF_RE.sub(" ", stripped)
+        for m in _PLAIN_SHEET_REF_RE.finditer(no_quoted):
+            ref_name = m.group(1)
+            if ref_name.casefold() not in valid_sheets_cf:
+                return "#REF!", f"referenced worksheet {ref_name!r} does not exist"
+    return None
+
+
 def _inspect_audit_cell(
     sname: str,
     coord: str,
@@ -120,19 +151,24 @@ def _inspect_audit_cell(
     if formula is not None:
         state["total_formulas"] += 1
     err_token = _extract_error_token(cached_val)
+    static_detail: str | None = None
     if err_token is None and cached_val is None and formula is None:
         err_token = _extract_error_token(fml_val)
-    if err_token is None and state["recalc_skipped"] and cached_val is None and formula is not None:
-        if _LITERAL_DIV0_RE.search(re.sub(r'"(?:""|[^"])*"', " ", formula)):
-            err_token = "#DIV/0!"
+    if err_token is None and state["recalc_skipped"] and formula is not None:
+        static_hit = _check_static_formula_error(formula, state.get("valid_sheets_cf") or set())
+        if static_hit is not None:
+            err_token, static_detail = static_hit
     if err_token is not None:
-        state["errors"].append({
+        err_entry = {
             "sheet": sname,
             "cell": coord,
             "value": str(cached_val if cached_val is not None else err_token),
             "error_type": err_token,
             "formula": formula,
-        })
+        }
+        if static_detail:
+            err_entry["detail"] = static_detail
+        state["errors"].append(err_entry)
         state["seen_coords"].add((sname, coord))
         return
     if formula is None and _is_number_stored_as_text(fml_val):
@@ -165,6 +201,7 @@ def _append_recalc_struct_errors(recalc_info: dict | None, errors: list[dict], s
 
 def _scan_workbook_cells(wb_val, wb_fml, get_column_letter, state: dict) -> None:
     try:
+        state["valid_sheets_cf"] = {n.casefold() for n in wb_fml.sheetnames}
         for sname in wb_fml.sheetnames:
             val_grid = _build_val_grid(wb_val[sname])
             for r_idx, row_vals in enumerate(wb_fml[sname].iter_rows(values_only=True), start=1):

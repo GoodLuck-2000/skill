@@ -1414,6 +1414,1261 @@ class XlsxV2ToolsTests(unittest.TestCase):
         self.assertEqual(ws_chk.column_dimensions["D"].width, 28.0)
         wb_chk.close()
 
+    def test_18_et_and_ett_input_support_conversion_and_template_protection(self):
+        import struct
+        import types
+        import _et_compat
+        import read_xlsx
+        import run_py
+        import xlsx_delivery
+
+        def _make_minimal_cfb(streams: list[str]) -> bytes:
+            buf = bytearray(512 * 3)
+            buf[0:8] = _et_compat.CFB_SIGNATURE
+            struct.pack_into("<H", buf, 30, 9)
+            struct.pack_into("<I", buf, 48, 1)
+            struct.pack_into("<I", buf, 76, 0)
+            struct.pack_into("<II", buf, 512, 0xFFFFFFFD, 0xFFFFFFFE)
+            entries = [("Root Entry", 5), *[(name, 2) for name in streams]]
+            for idx, (name, obj_type) in enumerate(entries[:4]):
+                off = 1024 + idx * 128
+                enc = (name + "\x00").encode("utf-16-le")
+                buf[off : off + len(enc)] = enc
+                struct.pack_into("<H", buf, off + 64, len(enc))
+                buf[off + 66] = obj_type
+            return bytes(buf)
+
+        # 1. OOXML .ett template (with non-standard ContentType) inspect, read, edit -> .xlsx deliverable
+        wb_t = openpyxl.Workbook()
+        wb_t.template = True
+        ws_t = wb_t.active
+        ws_t.title = "支行填报"
+        ws_t.merge_cells("A1:C1")
+        ws_t["A1"] = "2026年个人存款统计表"
+        ws_t["A2"], ws_t["B2"], ws_t["C2"] = "机构", "余额(亿元)", "双倍公式"
+        ws_t["A3"], ws_t["B3"], ws_t["C3"] = "一分行", None, "=B3*2"
+        ws_t["C3"].number_format = "#,##0.00"
+        wb_t.save(self.work / "raw_tpl.xltx")
+        wb_t.close()
+        with zipfile.ZipFile(self.work / "raw_tpl.xltx", "r") as zin, zipfile.ZipFile(self.work / "tpl.ett", "w") as zout:
+            for item in zin.infolist():
+                payload = zin.read(item.filename)
+                if item.filename == "[Content_Types].xml":
+                    payload = payload.replace(
+                        b"application/vnd.openxmlformats-officedocument.spreadsheetml.template.main+xml",
+                        b"application/vnd.kingsoft.et.template+xml",
+                    )
+                zout.writestr(item, payload)
+        tpl_bytes = (self.work / "tpl.ett").read_bytes()
+
+        p_sum = _run_cli("inspect_xlsx.py", ["--file", "tpl.ett", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_sum.returncode, 0, p_sum.stderr)
+        sum_data = json.loads(p_sum.stdout)["data"]
+        self.assertEqual(sum_data["file"], "tpl.ett")
+        self.assertEqual(sum_data["format"], "ett-ooxml")
+        self.assertTrue(sum_data["sheets"][0]["has_formulas"])
+
+        p_read = _run_cli("read_xlsx.py", ["tpl.ett", "--range", "A1:C3", "--include-styles"], cwd=self.work)
+        self.assertEqual(p_read.returncode, 0, p_read.stderr)
+        self.assertEqual(json.loads(p_read.stdout)["source_format"], "ett")
+
+        ops = json.dumps({"sheets": {"支行填报": {"update_cells": {"B3": 123456.78}}}}, ensure_ascii=False)
+        p_edit = _run_cli("edit_xlsx.py", ["--input", "tpl.ett", "--ops", ops, "--output", "tpl_已填充.xlsx"], cwd=self.work)
+        self.assertEqual(p_edit.returncode, 0, p_edit.stderr)
+        self.assertEqual((self.work / "tpl.ett").read_bytes(), tpl_bytes)
+        with zipfile.ZipFile(self.work / "tpl_已填充.xlsx", "r") as zout_chk:
+            ct = zout_chk.read("[Content_Types].xml")
+            self.assertIn(b"spreadsheetml.sheet.main+xml", ct)
+            self.assertNotIn(b"template.main+xml", ct)
+        wb_filled = openpyxl.load_workbook(self.work / "tpl_已填充.xlsx", data_only=False)
+        self.assertFalse(wb_filled.template)
+        self.assertEqual(wb_filled["支行填报"]["B3"].value, 123456.78)
+        self.assertEqual(wb_filled["支行填报"]["C3"].value, "=B3*2")
+        self.assertGreaterEqual(wb_filled["支行填报"].column_dimensions["B"].width, 15.0)
+        self.assertGreaterEqual(wb_filled["支行填报"].column_dimensions["C"].width, 18.0)
+        wb_filled.close()
+
+        # 2. Disguised HTML and TSV .et files work for inspect/read/run_py, while edit rejects non-OOXML templates
+        (self.work / "src_html.et").write_text(
+            "<table><tr><th>机构</th><th>余额</th></tr><tr><td>二分行</td><td>345.67</td></tr></table>",
+            encoding="utf-8",
+        )
+        (self.work / "src_tsv.et").write_text("机构\t年增量\n二分行\t25.5\n", encoding="utf-8")
+
+        p_html = _run_cli("inspect_xlsx.py", ["--file", "src_html.et", "--mode", "slice"], cwd=self.work)
+        self.assertEqual(p_html.returncode, 0, p_html.stderr)
+        self.assertEqual(json.loads(p_html.stdout)["data"]["format"], "et-html")
+        self.assertEqual(json.loads(p_html.stdout)["data"]["rows"][1]["cells"]["B"], 345.67)
+
+        p_tsv = _run_cli("inspect_xlsx.py", ["--file", "src_tsv.et", "--mode", "slice"], cwd=self.work)
+        self.assertEqual(p_tsv.returncode, 0, p_tsv.stderr)
+        self.assertEqual(json.loads(p_tsv.stdout)["data"]["format"], "et-text")
+        self.assertEqual(json.loads(p_tsv.stdout)["data"]["rows"][1]["cells"]["A"], "二分行")
+
+        p_html_tpl = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "src_html.et", "--ops", json.dumps({"sheets": {"Table1": {"update_cells": {"B2": 1}}}}), "--output", "filled_html.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_html_tpl.returncode, 0, p_html_tpl.stderr)
+        wb_ht = openpyxl.load_workbook(self.work / "filled_html.xlsx", data_only=True)
+        self.assertEqual(wb_ht["Table1"]["B2"].value, 1)
+        wb_ht.close()
+
+        # 3. run_py supports openpyxl.load_workbook(.et/.ett), pd.read_excel(.et), protects .et/.ett against overwrite,
+        #    and cleans up temp artifacts cleanly
+        runpy_script = (
+            "import json, openpyxl, xlsx_delivery\n"
+            "from unittest import mock\n"
+            "wb_s = openpyxl.load_workbook('src_html.et', read_only=True)\n"
+            "val = wb_s.active.cell(row=2, column=2).value\n"
+            "wb_s.close()\n"
+            "wb_t = openpyxl.load_workbook('tpl.ett')\n"
+            "wb_t['支行填报']['B3'] = val\n"
+            "recorded = []\n"
+            "def fake_fin(output, protected_inputs, *, status, result=None):\n"
+            "    recorded.append([str(p) for p in protected_inputs])\n"
+            "    return {'status': status, 'archive_status': 'success', 'files': [{'output': str(output), 'archive_output': f'output/q1/{output}', 'archive_status': 'copied', 'archive_verified': True}], 'warnings': []}\n"
+            "with mock.patch('xlsx_delivery.finalize_delivery', side_effect=fake_fin):\n"
+            "    res = xlsx_delivery.save_workbook_delivery(wb_t, 'runpy_ett_filled.xlsx')\n"
+            "wb_t.close()\n"
+            "print(json.dumps({'val': val, 'status': res['status'], 'prot': recorded[0]}, ensure_ascii=False))\n"
+        )
+        p_rpy = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+            input=runpy_script,
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_rpy.returncode, 0, p_rpy.stderr)
+        rpy_out = json.loads(p_rpy.stdout.strip())
+        self.assertEqual(rpy_out["val"], 345.67)
+        self.assertEqual(rpy_out["status"], "edited")
+        self.assertIn("tpl.ett", rpy_out["prot"])
+        self.assertIn("src_html.et", rpy_out["prot"])
+
+        # Refuse in-place wb.save('tpl.ett'), while allowing saving decoded .et to a NEW .xlsx file
+        p_blk = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+            input="import openpyxl\nwb = openpyxl.load_workbook('tpl.ett')\nwb.save('tpl.ett')\n",
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertNotEqual(p_blk.returncode, 0)
+        self.assertEqual((self.work / "tpl.ett").read_bytes(), tpl_bytes)
+
+        p_ok_et = subprocess.run(
+            [sys.executable, "-I", "-B", str(SCRIPTS_DIR / "run_py.py"), "-"],
+            input="import openpyxl, xlsx_delivery\nwb = openpyxl.load_workbook('src_html.et')\nxlsx_delivery.save_workbook_delivery(wb, 'out_from_et.xlsx')\n",
+            cwd=str(self.work),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(p_ok_et.returncode, 0, p_ok_et.stderr)
+        self.assertTrue((self.work / "out_from_et.xlsx").is_file())
+
+        # Verify pd.read_excel patch intercepts .et/.ett cleanly when pandas module is present
+        seen_io = []
+        fake_pd = types.SimpleNamespace(read_excel=lambda io_arg, **_kw: seen_io.append(io_arg) or "df_ok")
+        old_cwd = Path.cwd()
+        self.addCleanup(os.chdir, old_cwd)
+        os.chdir(self.work)
+        with mock.patch.dict(sys.modules, {"pandas": fake_pd}):
+            run_py._PATCHED_REFS.pop("pd_read_excel", None)
+            run_py._patch_pandas_read_excel()
+            res_pd = fake_pd.read_excel("src_html.et")
+            run_py._cleanup_et_cache()
+        self.assertEqual(res_pd, "df_ok")
+        self.assertTrue(seen_io[0].endswith(".xlsx"))
+
+        # 4. Encrypted & proprietary CFB .et handling (plus mocked soffice & xlrd decoders)
+        (self.work / "enc.et").write_bytes(_make_minimal_cfb(["EncryptionInfo", "EncryptedPackage"]))
+        p_enc = _run_cli("inspect_xlsx.py", ["--file", "enc.et"], cwd=self.work)
+        self.assertNotEqual(p_enc.returncode, 0)
+        self.assertIn("加密", json.loads(p_enc.stdout)["message"])
+
+        (self.work / "prop.et").write_bytes(_make_minimal_cfb(["Workbook", "ETStream"]))
+        p_prop = _run_cli("inspect_xlsx.py", ["--file", "prop.et"], cwd=self.work)
+        self.assertNotEqual(p_prop.returncode, 0)
+        self.assertIn("ETStream", json.loads(p_prop.stdout)["message"])
+
+        # Mocked soffice conversion enables full CFB inspect + lossless template edit
+        def _fake_soffice(src_arg: Path, timeout: int = 45):
+            del src_arg, timeout
+            tmp_dir = Path(tempfile.mkdtemp(prefix="test_lo_"))
+            out_x = tmp_dir / "lo_out.xlsx"
+            shutil.copyfile(self.work / "raw_tpl.xltx", out_x)
+            wb_lo = openpyxl.load_workbook(out_x)
+            wb_lo.template = False
+            wb_lo.save(out_x)
+            wb_lo.close()
+            return _et_compat.PreparedETWorkbook(
+                path=out_x,
+                source_path=self.work / "prop.et",
+                tmp_dir=tmp_dir,
+                kind="cfb",
+                backend="soffice",
+                lossy=False,
+                warning="converted via soffice",
+            )
+
+        with mock.patch.object(_et_compat, "convert_et_via_soffice", side_effect=_fake_soffice):
+            buf_out = io.StringIO()
+            with redirect_stdout(buf_out):
+                rc_insp = inspect_xlsx.main(["--file", "prop.et", "--mode", "summary"])
+            self.assertEqual(rc_insp, 0)
+            self.assertEqual(json.loads(buf_out.getvalue())["data"]["format"], "et-soffice")
+
+            buf_edit = io.StringIO()
+            with redirect_stdout(buf_edit), redirect_stderr(io.StringIO()):
+                rc_ed = edit_xlsx.main(["--input", "prop.et", "--ops", ops, "--output", "prop_filled.xlsx"])
+            self.assertEqual(rc_ed, 0)
+            self.assertTrue((self.work / "prop_filled.xlsx").is_file())
+
+        # Mocked xlrd decoder allows CFB inspect/read but refuses lossy template edit
+        class _FakeCell:
+            def __init__(self, ctype, value):
+                self.ctype = ctype
+                self.value = value
+
+        class _FakeSheet:
+            name = "支行表"
+            nrows = 2
+            ncols = 2
+            merged_cells = []
+
+            def cell(self, r, c):
+                grid = [["机构", "余额"], ["三分行", 99.5]]
+                return _FakeCell(1 if isinstance(grid[r][c], str) else 2, grid[r][c])
+
+        class _FakeBook:
+            datemode = 0
+
+            def sheets(self):
+                return [_FakeSheet()]
+
+        fake_xlrd = types.ModuleType("xlrd")
+        fake_xlrd.XL_CELL_EMPTY = 0
+        fake_xlrd.XL_CELL_DATE = 3
+        fake_xlrd.XL_CELL_BOOLEAN = 4
+        fake_xlrd.open_workbook = lambda **_kw: _FakeBook()
+        with mock.patch.dict(sys.modules, {"xlrd": fake_xlrd}), \
+                mock.patch.object(_et_compat, "convert_et_via_soffice", return_value=None):
+            buf_xlrd = io.StringIO()
+            with redirect_stdout(buf_xlrd):
+                rc_x = inspect_xlsx.main(["--file", "prop.et", "--mode", "slice"])
+            self.assertEqual(rc_x, 0)
+            x_payload = json.loads(buf_xlrd.getvalue())["data"]
+            self.assertEqual(x_payload["format"], "et-xlrd")
+            self.assertEqual(x_payload["rows"][1]["cells"]["B"], 99.5)
+
+            buf_rx = io.StringIO()
+            with redirect_stdout(buf_rx):
+                rc_rx = read_xlsx.main(["prop.et"])
+            self.assertEqual(rc_rx, 0)
+            self.assertEqual(json.loads(buf_rx.getvalue())["conversion_backend"], "xlrd")
+
+            ops_prop = json.dumps({"sheets": {"支行表": {"update_cells": {"B2": 188.5}}}})
+            buf_ed_ok = io.StringIO()
+            with redirect_stdout(buf_ed_ok), redirect_stderr(io.StringIO()):
+                rc_ed_ok = edit_xlsx.main(["--input", "prop.et", "--ops", ops_prop, "--output", "prop_xlrd_filled.xlsx"])
+            self.assertEqual(rc_ed_ok, 0, buf_ed_ok.getvalue())
+            wb_pf = openpyxl.load_workbook("prop_xlrd_filled.xlsx", data_only=True)
+            self.assertEqual(wb_pf["支行表"]["B2"].value, 188.5)
+            wb_pf.close()
+
+        # Mocked python_calamine fallback when xlrd and soffice are both absent
+        import datetime
+
+        class _FakeCalSheet:
+            def to_python(self, skip_empty_area=False):
+                del skip_empty_area
+                return [["日期", "金额"], [datetime.datetime(2026, 6, 30, 0, 0), 88.5]]
+
+        class _FakeCalBook:
+            sheet_names = ["汇总"]
+
+            def get_sheet_by_name(self, name):
+                del name
+                return _FakeCalSheet()
+
+        fake_cal = types.SimpleNamespace(
+            CalamineWorkbook=types.SimpleNamespace(from_object=lambda _bio: _FakeCalBook())
+        )
+        with mock.patch.dict(sys.modules, {"python_calamine": fake_cal}), \
+                mock.patch.object(_et_compat, "convert_et_via_soffice", return_value=None):
+            buf_cal = io.StringIO()
+            with redirect_stdout(buf_cal):
+                rc_cal = inspect_xlsx.main(["--file", "prop.et", "--mode", "slice"])
+            self.assertEqual(rc_cal, 0)
+            cal_data = json.loads(buf_cal.getvalue())["data"]
+            self.assertEqual(cal_data["format"], "et-calamine")
+            self.assertEqual(cal_data["rows"][1]["cells"]["A"], "2026-06-30")
+            self.assertEqual(cal_data["rows"][1]["cells"]["B"], 88.5)
+
+
+        # 5. Pure-Python CFB + BIFF8 reader (including CONTINUE SST, MiniFAT, dates, merges, formulas)
+        #    and CFB zlib-OOXML support when xlrd/calamine/soffice are all absent
+        import datetime
+        import zlib
+        import _biff_compat
+
+        def _pack_rec(opcode: int, payload: bytes) -> bytes:
+            return struct.pack("<HH", opcode, len(payload)) + payload
+
+        def _pack_u16_str(text: str, *, one_byte: bool = False) -> bytes:
+            raw_u = text.encode("utf-16-le")
+            hdr = struct.pack("<BB" if one_byte else "<HB", len(text), 1)
+            return hdr + raw_u
+
+        def _build_full_cfb(streams_dict: dict[str, bytes], *, use_minifat: bool = False) -> bytes:
+            # Build clean 512-byte sector OLE2 CFB storing arbitrary regular or MiniFAT streams.
+            sec_size = 512
+            fat_entries: list[int] = [0xFFFFFFFD, 0xFFFFFFFE]  # sec 0 = FAT, sec 1 = Dir
+            data_sectors: list[bytes] = []
+            dir_specs: list[tuple[str, int, int, int]] = []
+            mini_fat: list[int] = []
+            mini_chunks: list[bytes] = []
+
+            def _append_regular_stream(payload: bytes) -> tuple[int, int]:
+                if not payload:
+                    return 0xFFFFFFFE, 0
+                start = len(fat_entries)
+                n_sec = (len(payload) + sec_size - 1) // sec_size
+                padded = payload.ljust(n_sec * sec_size, b"\x00")
+                for i in range(n_sec):
+                    sid = len(fat_entries)
+                    fat_entries.append(0xFFFFFFFE if i == n_sec - 1 else sid + 1)
+                    data_sectors.append(padded[i * sec_size : (i + 1) * sec_size])
+                return start, len(payload)
+
+            for sname, sdata in streams_dict.items():
+                if use_minifat and len(sdata) < 4096:
+                    mstart = len(mini_fat)
+                    n_m = (len(sdata) + 63) // 64
+                    mpad = sdata.ljust(n_m * 64, b"\x00")
+                    for i in range(n_m):
+                        msid = len(mini_fat)
+                        mini_fat.append(0xFFFFFFFE if i == n_m - 1 else msid + 1)
+                        mini_chunks.append(mpad[i * 64 : (i + 1) * 64])
+                    dir_specs.append((sname, 2, mstart, len(sdata)))
+                else:
+                    rstart, rsize = _append_regular_stream(sdata)
+                    dir_specs.append((sname, 2, rstart, rsize))
+
+            minifat_start, minifat_cnt = 0xFFFFFFFE, 0
+            root_start, root_size = 0xFFFFFFFE, 0
+            if mini_chunks:
+                root_start, root_size = _append_regular_stream(b"".join(mini_chunks))
+                mf_bytes = struct.pack(f"<{len(mini_fat)}I", *mini_fat)
+                minifat_start, _ = _append_regular_stream(mf_bytes)
+                minifat_cnt = 1
+
+            dir_buf = bytearray(sec_size)
+            all_dirs = [("Root Entry", 5, root_start, root_size), *dir_specs]
+            for idx, (dname, dtype, dstart, dsize) in enumerate(all_dirs[:4]):
+                off = idx * 128
+                enc = (dname + "\x00").encode("utf-16-le")
+                dir_buf[off : off + len(enc)] = enc
+                struct.pack_into("<H", dir_buf, off + 64, len(enc))
+                dir_buf[off + 66] = dtype
+                struct.pack_into("<II", dir_buf, off + 116, dstart, dsize)
+
+            hdr = bytearray(sec_size)
+            hdr[0:8] = _biff_compat.CFB_SIGNATURE
+            struct.pack_into("<H", hdr, 26, 3)
+            struct.pack_into("<H", hdr, 28, 0xFFFE)
+            struct.pack_into("<HH", hdr, 30, 9, 6)
+            struct.pack_into("<I", hdr, 44, 1)  # 1 FAT sector
+            struct.pack_into("<I", hdr, 48, 1)  # dir at sec 1
+            struct.pack_into("<I", hdr, 56, 4096)
+            struct.pack_into("<III", hdr, 60, minifat_start, minifat_cnt, 0xFFFFFFFE)
+            difat = [0xFFFFFFFF] * 109
+            difat[0] = 0
+            struct.pack_into("<109I", hdr, 76, *difat)
+
+            fat_buf = bytearray(struct.pack(f"<{len(fat_entries)}I", *fat_entries))
+            fat_buf.extend(b"\xff" * (sec_size - len(fat_buf)))
+            return bytes(hdr) + bytes(fat_buf) + bytes(dir_buf) + b"".join(data_sectors)
+
+        # Build BIFF8 stream with SST spanning CONTINUE boundary, XF date format, RK/MULRK, BOOLERR, FORMULA+STRING, MERGEDCELLS
+        g_head = (
+            _pack_rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0005, 0x0DBB, 0x07CC))
+            + _pack_rec(0x0042, struct.pack("<H", 1200))
+            + _pack_rec(0x0022, struct.pack("<H", 0))
+            + _pack_rec(0x00E0, struct.pack("<HH", 0, 0))    # xf 0: General
+            + _pack_rec(0x00E0, struct.pack("<HH", 0, 14))   # xf 1: built-in date format 14
+        )
+        # String 0 ("标题合并"), String 1 split across SST + CONTINUE ("一" in SST, "分行" in CONTINUE!)
+        s0_bytes = _pack_u16_str("标题合并")
+        s1_head = struct.pack("<HB", 3, 1) + "一".encode("utf-16-le")
+        s1_cont = b"\x01" + "分行".encode("utf-16-le")
+        sst_rec = _pack_rec(0x00FC, struct.pack("<II", 2, 2) + s0_bytes + s1_head) + _pack_rec(0x003C, s1_cont)
+
+        ws_body = (
+            _pack_rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0010, 0x0DBB, 0x07CC))
+            + _pack_rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0))                 # A1 = "标题合并"
+            + _pack_rec(0x00E5, struct.pack("<HHHHH", 1, 0, 0, 0, 1))              # merge A1:B1
+            + _pack_rec(0x00FD, struct.pack("<HHHI", 1, 0, 0, 1))                 # A2 = "一分行" (split SST!)
+            + _pack_rec(0x027E, struct.pack("<HHHI", 1, 1, 0, ((-125 << 2) | 0x02) & 0xFFFFFFFF))  # B2 = -125 (signed RK int)
+            + _pack_rec(0x027E, struct.pack("<HHHI", 1, 2, 0, (12345 << 2) | 0x03))  # C2 = 123.45 (RK div100)
+            + _pack_rec(0x0203, struct.pack("<HHHd", 1, 3, 1, 46203.0))            # D2 = 2026-06-30 (date xf=1)
+            + _pack_rec(0x0205, struct.pack("<HHHBB", 2, 0, 0, 1, 0))              # A3 = True
+            + _pack_rec(0x0205, struct.pack("<HHHBB", 2, 1, 0, 0x07, 1))           # B3 = #DIV/0!
+            + _pack_rec(0x0006, struct.pack("<HHHd", 2, 2, 0, 99.5) + b"\x00\x00\x00\x00\x00\x00\x00\x00")  # C3 formula
+            + _pack_rec(0x0006, struct.pack("<HHHBB4sH", 2, 3, 0, 0, 0, b"\x00" * 4, 0xFFFF) + b"\x00\x00\x00\x00\x00\x00\x00\x00")
+            + _pack_rec(0x0207, _pack_u16_str("合格"))                             # D3 cached string formula
+            + _pack_rec(0x000A, b"")
+        )
+        bs_placeholder = _pack_rec(0x0085, struct.pack("<IH", 0, 0) + _pack_u16_str("存款明细", one_byte=True))
+        eof_rec = _pack_rec(0x000A, b"")
+        ws_offset = len(g_head + bs_placeholder + sst_rec + eof_rec)
+        bs_real = _pack_rec(0x0085, struct.pack("<IH", ws_offset, 0) + _pack_u16_str("存款明细", one_byte=True))
+        biff_stream = g_head + bs_real + sst_rec + eof_rec + ws_body
+
+        # Put under WPS variant stream name 'Workbooks' inside MiniFAT CFB (<4096B if padded or regular)
+        (self.work / "biff_mini.et").write_bytes(_build_full_cfb({"Workbooks": biff_stream}, use_minifat=True))
+        (self.work / "biff_reg.xls").write_bytes(_build_full_cfb({"Workbook": biff_stream}, use_minifat=False))
+
+        p_biff = _run_cli(
+            "inspect_xlsx.py",
+            ["--file", "biff_mini.et", "--mode", "slice", "--rows", "1:3", "--unmerge-fill"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_biff.returncode, 0, p_biff.stderr)
+        b_res = json.loads(p_biff.stdout)["data"]
+        self.assertEqual(b_res["format"], "et-biff-stdlib")
+        self.assertEqual(b_res["sheet"], "存款明细")
+        self.assertEqual(b_res["rows"][0]["cells"]["B"], "标题合并")
+        self.assertEqual(b_res["rows"][1]["cells"]["A"], "一分行")
+        self.assertEqual(b_res["rows"][1]["cells"]["B"], -125)
+        self.assertAlmostEqual(b_res["rows"][1]["cells"]["C"], 123.45)
+        self.assertEqual(b_res["rows"][1]["cells"]["D"], "2026-06-30")
+        self.assertIs(b_res["rows"][2]["cells"]["A"], True)
+        self.assertEqual(b_res["rows"][2]["cells"]["B"], "#DIV/0!")
+        self.assertEqual(b_res["rows"][2]["cells"]["C"], 99.5)
+        self.assertEqual(b_res["rows"][2]["cells"]["D"], "合格")
+
+        # Pure-Python BIFF8 also works via read_xlsx.py and legacy .xls without xlrd
+        p_biff_r = _run_cli("read_xlsx.py", ["biff_mini.et"], cwd=self.work)
+        self.assertEqual(p_biff_r.returncode, 0, p_biff_r.stderr)
+        self.assertEqual(json.loads(p_biff_r.stdout)["conversion_backend"], "biff-stdlib")
+
+        p_xls_r = _run_cli("inspect_xlsx.py", ["--file", "biff_reg.xls", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_xls_r.returncode, 0, p_xls_r.stderr)
+        self.assertEqual(json.loads(p_xls_r.stdout)["data"]["sheets"][0]["name"], "存款明细")
+
+        # Embedded zlib-compressed OOXML inside CFB ETStream supports LOSSLESS inspect + template edit!
+        zlib_et = zlib.compress((self.work / "tpl.ett").read_bytes())
+        (self.work / "cfb_zlib_tpl.ett").write_bytes(_build_full_cfb({"ETStream": zlib_et}, use_minifat=False))
+        p_cz = _run_cli("edit_xlsx.py", ["--input", "cfb_zlib_tpl.ett", "--ops", ops, "--output", "cfb_zlib_filled.xlsx"], cwd=self.work)
+        self.assertEqual(p_cz.returncode, 0, p_cz.stderr)
+        wb_cz = openpyxl.load_workbook(self.work / "cfb_zlib_filled.xlsx", data_only=False)
+        self.assertEqual(wb_cz["支行填报"]["B3"].value, 123456.78)
+        self.assertEqual(wb_cz["支行填报"]["C3"].value, "=B3*2")
+        wb_cz.close()
+
+        # FILEPASS BIFF record triggers clear encryption rejection
+        enc_biff = _pack_rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0005, 0, 0)) + _pack_rec(0x002F, b"\x01\x00\x02\x00") + _pack_rec(0x000A, b"")
+        (self.work / "biff_enc.et").write_bytes(_build_full_cfb({"Workbook": enc_biff}, use_minifat=False))
+        p_benc = _run_cli("inspect_xlsx.py", ["--file", "biff_enc.et"], cwd=self.work)
+        self.assertNotEqual(p_benc.returncode, 0)
+        self.assertIn("FILEPASS", json.loads(p_benc.stdout)["message"])
+
+        # Proprietary ETStream non-BIFF reports exact stream list & header bytes
+        (self.work / "raw_etstream.et").write_bytes(_build_full_cfb({"ETStream": b"\xaa\xbb\xcc\xdd12345678"}, use_minifat=True))
+        p_raw = _run_cli("inspect_xlsx.py", ["--file", "raw_etstream.et"], cwd=self.work)
+        self.assertNotEqual(p_raw.returncode, 0)
+        msg_raw = json.loads(p_raw.stdout)["message"]
+        self.assertIn("ETStream(12B, head=aabbccdd", msg_raw)
+
+        # Fake PK header inside ETStream must never trigger unhandled KeyError in inspect_xlsx or read_xlsx
+        fake_pk = zlib.compress(b"PK\x03\x04not_a_real_ooxml_zip_payload")
+        (self.work / "fake_pk_et.et").write_bytes(_build_full_cfb({"ETStream": fake_pk}, use_minifat=True))
+        p_fpk = _run_cli("inspect_xlsx.py", ["--file", "fake_pk_et.et"], cwd=self.work)
+        self.assertNotEqual(p_fpk.returncode, 0)
+        self.assertIn("ETStream", json.loads(p_fpk.stdout)["message"])
+        p_fpk_r = _run_cli("read_xlsx.py", ["fake_pk_et.et"], cwd=self.work)
+        self.assertNotEqual(p_fpk_r.returncode, 0)
+        self.assertEqual(json.loads(p_fpk_r.stdout)["status"], "unsupported")
+
+        # BIFF8 with giant MERGEDCELLS (65536x256), control chars (\x00\x07), and NaN float must not OOM or crash
+        nan_bytes = struct.pack("<d", float("nan"))
+        giant_ws = (
+            _pack_rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0010, 0x0DBB, 0x07CC))
+            + _pack_rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0))
+            + _pack_rec(0x0204, struct.pack("<HHH", 1, 0, 0) + _pack_u16_str("清洗\x00\x07文本"))
+            + _pack_rec(0x0203, struct.pack("<HHH", 1, 1, 0) + nan_bytes)
+            + _pack_rec(0x00E5, struct.pack("<HHHHH", 1, 0, 65535, 0, 255))
+            + _pack_rec(0x000A, b"")
+        )
+        giant_bs = _pack_rec(0x0085, struct.pack("<IH", len(g_head + bs_placeholder + sst_rec + eof_rec), 0) + _pack_u16_str("大跨度表", one_byte=True))
+        giant_biff = g_head + giant_bs + sst_rec + eof_rec + giant_ws
+        (self.work / "giant_merge.et").write_bytes(_build_full_cfb({"Workbook": giant_biff}, use_minifat=False))
+        p_giant = _run_cli("inspect_xlsx.py", ["--file", "giant_merge.et", "--mode", "slice", "--rows", "1:5"], cwd=self.work)
+        self.assertEqual(p_giant.returncode, 0, p_giant.stderr)
+        g_data = json.loads(p_giant.stdout)["data"]
+        self.assertEqual(g_data["sheet"], "大跨度表")
+        self.assertEqual(g_data["rows"][0]["cells"]["A"], "标题合并")
+        p_giant_r = _run_cli("read_xlsx.py", ["giant_merge.et"], cwd=self.work)
+        self.assertEqual(p_giant_r.returncode, 0, p_giant_r.stderr)
+        gr_cells = {c["coord"]: c["value"] for r in json.loads(p_giant_r.stdout)["sheets"][0]["rows"] for c in r}
+        self.assertEqual(gr_cells["A2"], "清洗文本")
+        self.assertNotIn("B2", gr_cells)
+
+        # Corrupt CFB DIFAT header must fail cleanly without hanging or OOM
+        corrupt_cfb = bytearray(_build_full_cfb({"ETStream": b"\xaa\xbb"}, use_minifat=False))
+        struct.pack_into("<I", corrupt_cfb, 44, 0x0FFFFFFF)
+        struct.pack_into("<I", corrupt_cfb, 68, 2)
+        (self.work / "corrupt_difat.et").write_bytes(bytes(corrupt_cfb))
+        p_bad_cfb = _run_cli("inspect_xlsx.py", ["--file", "corrupt_difat.et"], cwd=self.work)
+        self.assertNotEqual(p_bad_cfb.returncode, 0)
+        self.assertIn("无法读取", json.loads(p_bad_cfb.stdout)["message"])
+
+        # OOXML .et with mixed-case xl/Workbook.xml loads and edits cleanly to .xlsx
+        with zipfile.ZipFile(self.work / "tpl.ett", "r") as zin, zipfile.ZipFile(self.work / "case_tpl.et", "w") as zout:
+            for item in zin.infolist():
+                out_n = "xl/Workbook.xml" if item.filename.lower() == "xl/workbook.xml" else item.filename
+                zout.writestr(out_n, zin.read(item.filename))
+        p_case = _run_cli("edit_xlsx.py", ["--input", "case_tpl.et", "--ops", ops, "--output", "case_filled.xlsx"], cwd=self.work)
+        self.assertEqual(p_case.returncode, 0, p_case.stderr)
+        self.assertTrue((self.work / "case_filled.xlsx").is_file())
+
+        # Root-layout .et (workbook.xml without xl/), missing _rels/.rels, UTF-8 BOM [Content_Types].xml, and hidden sheet state
+        wb_vis_hid = openpyxl.Workbook()
+        ws_main = wb_vis_hid.active
+        ws_main.title = "主表"
+        ws_main["A1"] = "机构"
+        ws_main["B1"] = "余额"
+        ws_hid = wb_vis_hid.create_sheet("隐藏参数")
+        ws_hid.sheet_state = "hidden"
+        ws_hid["A1"] = "系数"
+        wb_vis_hid.save(self.work / "vis_hid_src.xlsx")
+        wb_vis_hid.close()
+
+        with zipfile.ZipFile(self.work / "vis_hid_src.xlsx", "r") as zin, zipfile.ZipFile(self.work / "root_no_rels.et", "w") as zout:
+            for item in zin.infolist():
+                low = item.filename.lower()
+                if low == "_rels/.rels":
+                    continue
+                payload = zin.read(item.filename)
+                if low == "[content_types].xml":
+                    payload = b"\xef\xbb\xbf" + payload.replace(b"/xl/", b"/")
+                    zout.writestr(item.filename, payload)
+                elif low.startswith("xl/"):
+                    zout.writestr(item.filename[3:], payload)
+                else:
+                    zout.writestr(item.filename, payload)
+
+        p_root_sum = _run_cli("inspect_xlsx.py", ["--file", "root_no_rels.et", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_root_sum.returncode, 0, p_root_sum.stderr)
+        r_sheets = json.loads(p_root_sum.stdout)["data"]["sheets"]
+        self.assertNotIn("sheet_state", r_sheets[0])
+        self.assertEqual(r_sheets[1]["sheet_state"], "hidden")
+
+        # XML fallback handles GBK XML, sequential <row>/<c> missing r="A1" (plus empty <c/> gap), and hidden sheet_state
+        gbk_sheet = (
+            '<?xml version="1.0" encoding="GBK"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row><c/><c t="inlineStr"><is><t>中文表头</t></is></c><c><v>123.5</v></c></row>'
+            '</sheetData></worksheet>'
+        ).encode("gbk")
+        with zipfile.ZipFile(self.work / "xml_seq_fallback.et", "w") as zout:
+            zout.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                '<Default Extension="xml" ContentType="application/xml"/>'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.wps-office.et.workbook"/></Types>',
+            )
+            zout.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+                '<sheet name="顺序坐标" sheetId="1" state="hidden" r:id="rId1"/></sheets></workbook>',
+            )
+            zout.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+            )
+            zout.writestr("xl/styles.xml", b"<broken-style")  # trigger openpyxl -> stdlib XML fallback cleanly
+            zout.writestr("xl/worksheets/sheet1.xml", gbk_sheet)
+
+        p_seq_i = _run_cli("inspect_xlsx.py", ["--file", "xml_seq_fallback.et", "--mode", "slice", "--rows", "1:1"], cwd=self.work)
+        self.assertEqual(p_seq_i.returncode, 0, p_seq_i.stderr)
+        seq_data = json.loads(p_seq_i.stdout)["data"]
+        self.assertEqual(seq_data["rows"][0]["cells"]["B"], "中文表头")
+        self.assertEqual(seq_data["rows"][0]["cells"]["C"], 123.5)
+
+        p_seq_r = _run_cli("read_xlsx.py", ["xml_seq_fallback.et"], cwd=self.work)
+        self.assertEqual(p_seq_r.returncode, 0, p_seq_r.stderr)
+        seq_rd = json.loads(p_seq_r.stdout)["sheets"][0]
+        self.assertEqual(seq_rd["sheet_state"], "hidden")
+        self.assertEqual(seq_rd["rows"][0][0]["coord"], "B1")
+        self.assertEqual(seq_rd["rows"][0][1]["coord"], "C1")
+
+
+
+
+    def test_19_cloud_sandbox_et_xls_and_template_guards(self):
+        """Verify P0/P1 cloud-sandbox upgrades: BIFF phonetic+numfmt, .xls full pipeline, OOXML self-heal, edit guards, fullCalcOnLoad, and static audit."""
+        import struct
+        import zipfile
+        import openpyxl
+
+        # 1. BIFF8 .xls & .et with Asian phonetic flag (0x04) + percentage number_format (0x0A -> 0.00%)
+        def _pack_rec(op: int, payload: bytes) -> bytes:
+            return struct.pack("<HH", op, len(payload)) + payload
+
+        def _build_cfb(streams: dict[str, bytes]) -> bytes:
+            sec_size = 512
+            fat_entries: list[int] = [0xFFFFFFFD, 0xFFFFFFFE]  # sec 0=FAT, sec 1=Dir
+            body_secs: list[bytes] = []
+            dir_buf = bytearray(sec_size)
+            root_n = ("Root Entry\x00").encode("utf-16-le")
+            dir_buf[0 : len(root_n)] = root_n
+            struct.pack_into("<H", dir_buf, 64, len(root_n))
+            dir_buf[66] = 5
+            struct.pack_into("<III", dir_buf, 68, 0xFFFFFFFF, 0xFFFFFFFF, 1 if streams else 0xFFFFFFFF)
+            struct.pack_into("<II", dir_buf, 116, 0xFFFFFFFE, 0)
+            for idx, (sname, sdata) in enumerate(streams.items(), start=1):
+                padded = sdata + b"\x00" * ((sec_size - (len(sdata) % sec_size)) % sec_size)
+                if len(padded) < 4096:
+                    padded += b"\x00" * (4096 - len(padded))
+                n_secs = len(padded) // sec_size
+                start_sid = len(fat_entries)
+                for k in range(n_secs):
+                    body_secs.append(padded[k * sec_size : (k + 1) * sec_size])
+                    fat_entries.append(start_sid + k + 1 if k + 1 < n_secs else 0xFFFFFFFE)
+                off = idx * 128
+                rn = (sname + "\x00").encode("utf-16-le")
+                dir_buf[off : off + len(rn)] = rn
+                struct.pack_into("<H", dir_buf, off + 64, len(rn))
+                dir_buf[off + 66] = 2
+                struct.pack_into("<III", dir_buf, off + 68, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF)
+                struct.pack_into("<II", dir_buf, off + 116, start_sid, len(sdata))
+            fat_sec = bytearray(sec_size)
+            for i in range(128):
+                val = fat_entries[i] if i < len(fat_entries) else 0xFFFFFFFF
+                struct.pack_into("<I", fat_sec, i * 4, val)
+            hdr = bytearray(sec_size)
+            hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+            struct.pack_into("<HH", hdr, 24, 0x003E, 0x0003)
+            struct.pack_into("<H", hdr, 28, 0xFFFE)
+            struct.pack_into("<HH", hdr, 30, 9, 6)
+            struct.pack_into("<I", hdr, 44, 1)
+            struct.pack_into("<I", hdr, 48, 1)
+            struct.pack_into("<I", hdr, 56, 4096)
+            struct.pack_into("<II", hdr, 60, 0xFFFFFFFE, 0)
+            struct.pack_into("<II", hdr, 68, 0xFFFFFFFE, 0)
+            for slot in range(109):
+                struct.pack_into("<I", hdr, 76 + slot * 4, 0 if slot == 0 else 0xFFFFFFFF)
+            return bytes(hdr) + bytes(fat_sec) + bytes(dir_buf) + b"".join(body_secs)
+
+        # Build BIFF8 stream: XF[0]=General, XF[1]=fmt 10 (0.00%); LABEL with Asian phonetic flag (0x04 | 0x01)
+        g_bof = _pack_rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0005, 0, 0))
+        xf0 = _pack_rec(0x00E0, struct.pack("<HH", 0, 0) + b"\x00" * 16)
+        xf1 = _pack_rec(0x00E0, struct.pack("<HH", 0, 10) + b"\x00" * 16)  # built-in 0.00%
+        eof = _pack_rec(0x000A, b"")
+        ws_bof = _pack_rec(0x0809, struct.pack("<HHHH", 0x0600, 0x0010, 0, 0))
+        zh_txt = "个人存款增速".encode("utf-16-le")
+        phonetic_ext = b"\xde\xad\xbe\xef\x01\x02"
+        # LABEL (0x0204): row=0, col=0, xf=0, cch=6, flags=0x05 (utf16 + ext/phonetic), ext_size=6, text, ext_data
+        lbl_rec = _pack_rec(
+            0x0204,
+            struct.pack("<HHHHBI", 0, 0, 0, 6, 0x05, len(phonetic_ext)) + zh_txt + phonetic_ext,
+        )
+        num_rec = _pack_rec(0x0203, struct.pack("<HHHd", 0, 1, 1, 0.215))  # B1 = 0.215 with XF 1 (0.00%)
+        ws_body = ws_bof + lbl_rec + num_rec + eof
+        bs_name = b"\x05\x00Sheet"
+        bs_placeholder = _pack_rec(0x0085, struct.pack("<IBB", 0, 0, 0) + bs_name)
+        ws_offset = len(g_bof + xf0 + xf1 + bs_placeholder + eof)
+        bs_real = _pack_rec(0x0085, struct.pack("<IBB", ws_offset, 0, 0) + bs_name)
+        biff_stream = g_bof + xf0 + xf1 + bs_real + eof + ws_body
+
+        # Wrap under Workbooks so xlrd won't claim it and biff-stdlib decodes it with number_format + phonetic fix
+        (self.work / "biff_pct.et").write_bytes(_build_cfb({"Workbooks": biff_stream}))
+        (self.work / "biff_pct.xls").write_bytes(_build_cfb({"Workbooks": biff_stream}))
+        (self.work / "html_src.xls").write_text(
+            "<html><body><table><tr><td>机构</td><td>余额</td></tr><tr><td>一分行</td><td>888.5</td></tr></table></body></html>",
+            encoding="utf-8",
+        )
+
+        # inspect_xlsx summary exposes et_capabilities.editable_template == True (rebuilt_xlsx mode)
+        p_et_sum = _run_cli("inspect_xlsx.py", ["--file", "biff_pct.et", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_et_sum.returncode, 0, p_et_sum.stderr)
+        et_sum = json.loads(p_et_sum.stdout)["data"]
+        self.assertTrue(et_sum["et_capabilities"]["editable_template"])
+        self.assertEqual(et_sum["et_capabilities"]["template_mode"], "rebuilt_xlsx")
+        self.assertTrue(et_sum["et_capabilities"]["readable"])
+
+        # read_xlsx --include-styles preserves Chinese phonetic string without garbling AND preserves 0.00% number_format
+        p_et_rd = _run_cli("read_xlsx.py", ["biff_pct.et", "--include-styles"], cwd=self.work)
+        self.assertEqual(p_et_rd.returncode, 0, p_et_rd.stderr)
+        rd_row = json.loads(p_et_rd.stdout)["sheets"][0]["rows"][0]
+        self.assertEqual(rd_row[0]["value"], "个人存款增速")
+        self.assertAlmostEqual(rd_row[1]["value"], 0.215, places=6)
+        self.assertEqual(rd_row[1]["number_format"], "0.00%")
+
+        # .xls full pipeline: read_xlsx + run_py (openpyxl) work on both HTML .xls and BIFF .xls
+        p_xls_html_rd = _run_cli("read_xlsx.py", ["html_src.xls"], cwd=self.work)
+        self.assertEqual(p_xls_html_rd.returncode, 0, p_xls_html_rd.stderr)
+        self.assertEqual(json.loads(p_xls_html_rd.stdout)["sheets"][0]["rows"][1][1]["value"], 888.5)
+
+        p_xls_biff_rd = _run_cli("read_xlsx.py", ["biff_pct.xls", "--include-styles"], cwd=self.work)
+        self.assertEqual(p_xls_biff_rd.returncode, 0, p_xls_biff_rd.stderr)
+        self.assertEqual(json.loads(p_xls_biff_rd.stdout)["sheets"][0]["rows"][0][0]["value"], "个人存款增速")
+
+        p_xls_runpy = _run_cli(
+            "run_py.py",
+            ["-"],
+            cwd=self.work,
+            stdin_text=(
+                "import json, openpyxl\n"
+                "wb1 = openpyxl.load_workbook('html_src.xls', data_only=True)\n"
+                "wb2 = openpyxl.load_workbook('biff_pct.xls', data_only=True)\n"
+                "print(json.dumps({'h': wb1.active.cell(2, 2).value, 'b': wb2.active.cell(1, 1).value, 'nf': wb2.active.cell(1, 2).number_format}, ensure_ascii=False))\n"
+            ),
+        )
+        self.assertEqual(p_xls_runpy.returncode, 0, p_xls_runpy.stderr)
+        xls_rp = json.loads(p_xls_runpy.stdout.strip().splitlines()[-1])
+        self.assertEqual(xls_rp["h"], 888.5)
+        self.assertEqual(xls_rp["b"], "个人存款增速")
+        self.assertEqual(xls_rp["nf"], "0.00%")
+
+        # run_py allows wb.save() from decoded .et/.xls to a NEW .xlsx, while blocking in-place overwrite
+        p_xls_save = _run_cli(
+            "run_py.py",
+            ["-"],
+            cwd=self.work,
+            stdin_text="import openpyxl\nwb = openpyxl.load_workbook('html_src.xls')\nwb.save('exported_from_xls.xlsx')\n",
+        )
+        self.assertEqual(p_xls_save.returncode, 0, p_xls_save.stderr)
+        self.assertTrue((self.work / "exported_from_xls.xlsx").is_file())
+        p_xls_overwrite = _run_cli(
+            "run_py.py",
+            ["-"],
+            cwd=self.work,
+            stdin_text="import openpyxl\nwb = openpyxl.load_workbook('html_src.xls')\nwb.save('html_src.xls')\n",
+        )
+        self.assertNotEqual(p_xls_overwrite.returncode, 0)
+
+        # 2. OOXML .et with quirky styles.xml self-heals in run_py openpyxl.load_workbook
+        with zipfile.ZipFile(self.work / "quirky_styles.et", "w") as zout:
+            zout.writestr(
+                "[Content_Types].xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.kingsoft.et.sheet+xml"/>'
+                '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.kingsoft.et.worksheet+xml"/>'
+                '<Override PartName="/xl/styles.xml" ContentType="application/vnd.kingsoft.et.styles+xml"/>'
+                "</Types>",
+            )
+            zout.writestr(
+                "_rels/.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+                "</Relationships>",
+            )
+            zout.writestr(
+                "xl/workbook.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+                'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+                '<sheets><sheet name="S1" sheetId="1" r:id="rId1"/></sheets></workbook>',
+            )
+            zout.writestr(
+                "xl/_rels/workbook.xml.rels",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="/xl/worksheets/sheet1.xml"/>'
+                '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+                "</Relationships>",
+            )
+            zout.writestr("xl/styles.xml", "<broken_styles_xml")
+            zout.writestr(
+                "xl/worksheets/sheet1.xml",
+                '<?xml version="1.0" encoding="UTF-8"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                '<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>自愈成功</t></is></c><c r="B1"><v>321</v></c></row></sheetData>'
+                "</worksheet>",
+            )
+        p_heal = _run_cli(
+            "run_py.py",
+            ["-"],
+            cwd=self.work,
+            stdin_text="import json, openpyxl\nwb = openpyxl.load_workbook('quirky_styles.et', read_only=True)\nprint(json.dumps([wb['S1'].cell(1,1).value, wb['S1'].cell(1,2).value], ensure_ascii=False))\n",
+        )
+        self.assertEqual(p_heal.returncode, 0, p_heal.stderr)
+        self.assertEqual(json.loads(p_heal.stdout.strip().splitlines()[-1]), ["自愈成功", 321])
+
+        # 3. edit_xlsx formula-overwrite guard + horizontal merged-cell guard + fullCalcOnLoad
+        wb_tpl = openpyxl.Workbook()
+        ws_tpl = wb_tpl.active
+        ws_tpl.title = "T1"
+        ws_tpl["A1"] = "机构"
+        ws_tpl["B1"] = "指标1"
+        ws_tpl["C1"] = "指标2"
+        ws_tpl["D1"] = "合计"
+        ws_tpl.merge_cells("B2:C2")
+        ws_tpl["D2"] = "=B2*2"
+        wb_tpl.save(self.work / "guard_tpl.xlsx")
+        wb_tpl.close()
+
+        # Overwriting formula cell D2 with literal must fail by default
+        bad_ops = json.dumps({"sheets": {"T1": {"update_cells": {"D2": 999}}}})
+        p_fml_blk = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "guard_tpl.xlsx", "--ops", bad_ops, "--output", "should_fail_fml.xlsx"],
+            cwd=self.work,
+        )
+        self.assertNotEqual(p_fml_blk.returncode, 0)
+        self.assertIn("formula", p_fml_blk.stdout.lower() + p_fml_blk.stderr.lower())
+
+        # Writing across horizontal merge B2:C2 preserves first value (100), not overwritten by second (999)
+        ok_ops = json.dumps({"sheets": {"T1": {"write_tables": [{"start_cell": "A2", "data": [["一分行", 100, 999]]}]}}})
+        p_m_ok = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "guard_tpl.xlsx", "--ops", ok_ops, "--output", "guard_filled.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_m_ok.returncode, 0, p_m_ok.stderr)
+        wb_chk = openpyxl.load_workbook(self.work / "guard_filled.xlsx", data_only=False)
+        self.assertEqual(wb_chk["T1"]["B2"].value, 100)
+        self.assertEqual(wb_chk["T1"]["D2"].value, "=B2*2")
+        self.assertTrue(wb_chk.calculation.fullCalcOnLoad)
+        wb_chk.close()
+
+        # 4. recalc_audit pure-Python static formula checks
+        wb_bad_fml = openpyxl.Workbook()
+        ws_bf = wb_bad_fml.active
+        ws_bf.title = "Main"
+        ws_bf["A1"] = '=XLOOKUP("a", B1:B5, C1:C5)'
+        ws_bf["A2"] = '=TEXTJOIN(",", TRUE, B1:B3)'
+        ws_bf["A3"] = "=MissingSheet!B2"
+        ws_bf["A4"] = "=SUM(B1:B5"
+        wb_bad_fml.save(self.work / "static_bad.xlsx")
+        wb_bad_fml.close()
+
+        p_aud = _run_cli("recalc_audit.py", ["--file", "static_bad.xlsx", "--no-recalc"], cwd=self.work)
+        self.assertNotEqual(p_aud.returncode, 0)
+        aud_data = json.loads(p_aud.stdout)["data"]
+        self.assertEqual(aud_data["total_errors"], 4)
+        err_cells = {e["cell"]: e["error_type"] for e in aud_data["errors"]}
+        self.assertEqual(err_cells, {"A1": "#NAME?", "A2": "#NAME?", "A3": "#REF!", "A4": "#VALUE!"})
+
+
+    def test_20_embedded_et_engine_biff8_quirks_and_xlsx_isolation(self):
+        """Verify embedded pure-stdlib et_engine handles WPS CFB/BIFF8 quirks and leaves .xlsx path untouched."""
+        import struct
+        from unittest import mock
+        import openpyxl
+        import inspect_xlsx
+        import read_xlsx
+
+        def _rec(opcode: int, payload: bytes) -> bytes:
+            return struct.pack("<HH", opcode, len(payload)) + payload
+
+        # Build BIFF8 Workbook stream with:
+        # - Unknown global record 0x089C (WPS proprietary metadata)
+        # - SST with Chinese text
+        # - RSTRING (0x00D6) rich text cell
+        # - NUMBER cell + MERGEDCELLS
+        bof_glob = _rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0005, 0x0DBB, 0x07CC, 0, 0x00000600))
+        codepage = _rec(0x0042, struct.pack("<H", 1200))
+        unknown_wps = _rec(0x089C, b"\x01\x02\x03\x04")
+        s_hdr = "机构名称".encode("utf-16-le")
+        sst_payload = struct.pack("<II", 1, 1) + struct.pack("<HB", 4, 1) + s_hdr
+        sst = _rec(0x00FC, sst_payload)
+        eof = _rec(0x000A, b"")
+
+        # Build sheet substream
+        bof_ws = _rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0010, 0x0DBB, 0x07CC, 0, 0x00000600))
+        lbl_sst = _rec(0x00FD, struct.pack("<HHHI", 0, 0, 0, 0))  # A1 = "机构名称"
+        # RSTRING (0x00D6) at A2 = "北京分行" with 0 format runs
+        rstr_txt = "北京分行".encode("utf-16-le")
+        rstring = _rec(0x00D6, struct.pack("<HHHHB", 1, 0, 0, 4, 1) + rstr_txt + struct.pack("<H", 0))
+        # NUMBER at B2 = 8888.25
+        num_b2 = _rec(0x0203, struct.pack("<HHHd", 1, 1, 0, 8888.25))
+        # MERGEDCELLS A1:B1
+        merges = _rec(0x00E5, struct.pack("<HHHHH", 1, 0, 0, 0, 1))
+        ws_stream = bof_ws + lbl_sst + rstring + num_b2 + merges + eof
+
+        sheet_name_bytes = "存款表".encode("utf-16-le")
+        bs_stub = _rec(0x0085, struct.pack("<IBBBB", 0, 0, 0, len("存款表"), 1) + sheet_name_bytes)
+        ws_offset = len(bof_glob) + len(codepage) + len(unknown_wps) + len(bs_stub) + len(sst) + len(eof)
+        boundsheet = _rec(0x0085, struct.pack("<IBBBB", ws_offset, 0, 0, len("存款表"), 1) + sheet_name_bytes)
+        wb_stream = (bof_glob + codepage + unknown_wps + boundsheet + sst + eof + ws_stream).ljust(4096, b'\x00')
+
+        # Wrap in a quirky CFB container: fat_count=0 (DIFAT recovery), nonzero CLSID, trailing padding
+        sec_size = 512
+        n_wb_secs = (len(wb_stream) + sec_size - 1) // sec_size
+        wb_padded = wb_stream.ljust(n_wb_secs * sec_size, b"\x00")
+        fat_entries = [0xFFFFFFFD, 0xFFFFFFFE]  # sec 0 = FAT, sec 1 = Dir
+        wb_start = 2
+        for i in range(n_wb_secs):
+            fat_entries.append(0xFFFFFFFE if i == n_wb_secs - 1 else wb_start + i + 1)
+        while len(fat_entries) < 128:
+            fat_entries.append(0xFFFFFFFF)
+        fat_sec = struct.pack("<128I", *fat_entries[:128])
+
+        def _dir_entry(name: str, etype: int, start_sid: int, size: int, child: int = 0xFFFFFFFF) -> bytes:
+            raw_n = (name + "\x00").encode("utf-16-le")
+            buf = bytearray(128)
+            buf[0 : len(raw_n)] = raw_n
+            struct.pack_into("<H", buf, 64, len(raw_n))
+            buf[66] = etype
+            buf[67] = 1
+            struct.pack_into("<III", buf, 68, 0xFFFFFFFF, 0xFFFFFFFF, child)
+            struct.pack_into("<I", buf, 116, start_sid)
+            struct.pack_into("<Q", buf, 120, size)
+            return bytes(buf)
+
+        dir_sec = (_dir_entry("Root Entry", 5, 0xFFFFFFFE, 0, child=1) + _dir_entry("Workbook", 2, wb_start, len(wb_stream))).ljust(sec_size, b"\x00")
+        hdr = bytearray(sec_size)
+        hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        hdr[8:24] = b"\x20\x08\x02\x00" + b"\x00" * 12  # nonzero legacy CLSID
+        struct.pack_into("<HHHHHH", hdr, 24, 0x003E, 0x0003, 0xFFFE, 9, 6, 0)
+        struct.pack_into("<IIIIIII", hdr, 44, 0, 1, 0, 4096, 0xFFFFFFFE, 0, 0xFFFFFFFE)  # fat_count=0!
+        struct.pack_into("<I", hdr, 72, 0)  # difat_count=0
+        difat = [0] + [0xFFFFFFFF] * 108  # FAT is at sector 0 in DIFAT
+        struct.pack_into("<109I", hdr, 76, *difat)
+        quirky_cfb = bytes(hdr) + fat_sec + dir_sec + wb_padded + b"\x00" * 37  # trailing padding!
+
+        et_path = self.work / "wps_quirky.et"
+        et_path.write_bytes(quirky_cfb)
+
+        # 1. inspect_xlsx (summary + slice) must succeed via embedded et-engine
+        p_sum = _run_cli("inspect_xlsx.py", ["--file", "wps_quirky.et", "--mode", "summary"], cwd=self.work)
+        self.assertEqual(p_sum.returncode, 0, p_sum.stderr)
+        sum_data = json.loads(p_sum.stdout)["data"]
+        self.assertEqual(sum_data["conversion_backend"], "et-engine")
+        self.assertIn("et_diagnostics", sum_data)
+
+        p_ins = _run_cli("inspect_xlsx.py", ["--file", "wps_quirky.et", "--mode", "slice", "--rows", "1:5"], cwd=self.work)
+        self.assertEqual(p_ins.returncode, 0, p_ins.stderr)
+        ins_data = json.loads(p_ins.stdout)["data"]
+        self.assertEqual(ins_data["format"], "et-et-engine")
+        self.assertEqual(ins_data["sheet"], "存款表")
+        row_map = {r["row"]: r["cells"] for r in ins_data["rows"]}
+        self.assertEqual(row_map[1]["A"], "机构名称")
+        self.assertEqual(row_map[2]["A"], "北京分行")
+        self.assertAlmostEqual(float(row_map[2]["B"]), 8888.25, places=2)
+
+        # 2. read_xlsx must succeed via embedded et-engine
+        p_rd = _run_cli("read_xlsx.py", ["wps_quirky.et", "--sheet", "存款表"], cwd=self.work)
+        self.assertEqual(p_rd.returncode, 0, p_rd.stderr)
+        rd_obj = json.loads(p_rd.stdout)
+        self.assertEqual(rd_obj["conversion_backend"], "et-engine")
+        flat_cells = [c for row in rd_obj["sheets"][0]["rows"] for c in row]
+        cells_b2 = [c for c in flat_cells if c["coord"] == "B2"]
+        self.assertEqual(cells_b2[0]["value"], 8888.25)
+
+        # 3. run_py (openpyxl + pandas) must seamlessly read quirky .et via embedded et-engine
+        py_code = (
+            "import openpyxl, pandas as pd\n"
+            "wb = openpyxl.load_workbook('wps_quirky.et', data_only=True)\n"
+            "ws = wb['存款表']\n"
+            "assert ws['A1'].value == '机构名称' and ws['A2'].value == '北京分行'\n"
+            "assert abs(float(ws['B2'].value) - 8888.25) < 1e-6\n"
+            "df = pd.read_excel('wps_quirky.et', sheet_name='存款表')\n"
+            "assert len(df) == 1\n"
+            "print('ET_ENGINE_RUN_PY_OK')\n"
+        )
+        p_rp = _run_cli("run_py.py", ["-c", py_code], cwd=self.work)
+        self.assertEqual(p_rp.returncode, 0, p_rp.stderr)
+        self.assertIn("ET_ENGINE_RUN_PY_OK", p_rp.stdout)
+
+        # 3b. Binary CFB .et uploaded as a template can be filled via edit_xlsx and exported as .xlsx (even without soffice!)
+        import _et_compat
+        import edit_xlsx
+        fill_ops = json.dumps({"sheets": {"存款表": {"update_cells": {"B2": 9999.5, "A3": "上海分行", "B3": 4321.0}}}})
+        old_cwd_ed = os.getcwd()
+        buf_ed = io.StringIO()
+        try:
+            os.chdir(self.work)
+            with mock.patch.object(_et_compat, "convert_et_via_soffice", return_value=None),                     redirect_stdout(buf_ed), redirect_stderr(io.StringIO()):
+                rc_ed = edit_xlsx.main(["--input", "wps_quirky.et", "--ops", fill_ops, "--output", "wps_quirky_filled.xlsx"])
+        finally:
+            os.chdir(old_cwd_ed)
+        self.assertEqual(rc_ed, 0, buf_ed.getvalue())
+        wb_filled = openpyxl.load_workbook(self.work / "wps_quirky_filled.xlsx", data_only=True)
+        self.assertIn("存款表", wb_filled.sheetnames)
+        ws_f = wb_filled["存款表"]
+        self.assertEqual(ws_f["A1"].value, "机构名称")
+        self.assertEqual(ws_f["A2"].value, "北京分行")
+        self.assertAlmostEqual(float(ws_f["B2"].value), 9999.5, places=2)
+        self.assertEqual(ws_f["A3"].value, "上海分行")
+        self.assertAlmostEqual(float(ws_f["B3"].value), 4321.0, places=2)
+        self.assertIn("A1:B1", [str(rng) for rng in ws_f.merged_cells.ranges])
+        wb_filled.close()
+
+        # 4. Strict .xlsx isolation: normal .xlsx must NEVER touch et_engine
+        wb_norm = openpyxl.Workbook()
+        ws_norm = wb_norm.active
+        ws_norm.title = "NativeXlsx"
+        ws_norm["A1"] = "字段"
+        ws_norm["B1"] = "数值"
+        ws_norm["A2"] = "正常"
+        ws_norm["B2"] = 123.45
+        xlsx_path = self.work / "native_normal.xlsx"
+        wb_norm.save(xlsx_path)
+        wb_norm.close()
+
+        with mock.patch("et_engine.parse_et_bytes", side_effect=AssertionError("xlsx must not call et_engine")):
+            ins_x = inspect_xlsx.inspect_file(xlsx_path, mode="slice", rows="1:5")
+            self.assertEqual(ins_x["format"], "xlsx")
+            self.assertNotIn("conversion_backend", ins_x)
+            self.assertEqual(ins_x["rows"][1]["cells"]["B"], 123.45)
+
+            buf_rx = io.StringIO()
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(self.work)
+                with redirect_stdout(buf_rx):
+                    rc_rx = read_xlsx.main(["native_normal.xlsx"])
+            finally:
+                os.chdir(old_cwd)
+            self.assertEqual(rc_rx, 0)
+            rd_x = json.loads(buf_rx.getvalue())
+            self.assertEqual(rd_x["format"], "xlsx-model")
+            self.assertNotIn("conversion_backend", rd_x)
+            flat_x = [c for row in rd_x["sheets"][0]["rows"] for c in row]
+            cells_x = [c for c in flat_x if c["coord"] == "B2"]
+            self.assertEqual(cells_x[0]["value"], 123.45)
+
+    def test_21_biff8_et_visual_style_and_layout_preservation(self):
+        """Verify binary CFB .et templates preserve Font, Fill, Border, Alignment, RowHeight, ColWidth, and Blank cell styles in output .xlsx."""
+        import struct
+        from unittest import mock
+        import openpyxl
+        import _et_compat
+        import edit_xlsx
+
+        def _rec(opcode: int, payload: bytes) -> bytes:
+            return struct.pack("<HH", opcode, len(payload)) + payload
+
+        bof_glob = _rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0005, 0x0DBB, 0x07CC, 0, 0x00000600))
+        codepage = _rec(0x0042, struct.pack("<H", 1200))
+
+        # Font 0: normal 10pt 宋体; Font 1: bold 12pt 微软雅黑, blue (icv=12 -> 0000FF)
+        f0_name = "宋体".encode("utf-16-le")
+        font0 = _rec(0x0031, struct.pack("<HHHHHBBBBBB", 200, 0, 8, 400, 0, 0, 0, 0, 0, len("宋体"), 1) + f0_name)
+        f1_name = "微软雅黑".encode("utf-16-le")
+        font1 = _rec(0x0031, struct.pack("<HHHHHBBBBBB", 240, 0, 12, 700, 0, 0, 0, 0, 0, len("微软雅黑"), 1) + f1_name)
+
+        # XF 0: default style; XF 1: header style (font 1, center+wrap+vcenter, thin borders, solid fill icvFore=44 -> 99CCFF)
+        xf0 = _rec(0x00E0, bytes(20))
+        # align1: horiz=2 (center) | wrap=8 | vert=1<<4 (center) = 0x1A
+        # border1: L=1, R=1, T=1, B=1 -> 0x1111; border2: Lcol=8, Rcol=8 -> (8 | (8<<7))
+        # border3_fill: Tcol=8, Bcol=8, fls=1<<26 -> 8 | (8<<7) | (1<<26)
+        # fill_colors: icvFore=44, icvBack=65 -> 44 | (65<<7)
+        xf1_payload = struct.pack(
+            "<HHHBBBBHHIH",
+            1, 0, 0x0001,
+            0x1A, 0, 0, 0,
+            0x1111, 8 | (8 << 7),
+            8 | (8 << 7) | (1 << 26),
+            44 | (65 << 7),
+        )
+        xf1 = _rec(0x00E0, xf1_payload)
+        # XF 2: data style (font 0, ifmt=4 -> #,##0.00, right align=3 | vcenter=1<<4 = 0x13, thin borders)
+        xf2_payload = struct.pack(
+            "<HHHBBBBHHIH",
+            0, 4, 0x0001,
+            0x13, 0, 0, 0,
+            0x1111, 8 | (8 << 7),
+            8 | (8 << 7),
+            0,
+        )
+        xf2 = _rec(0x00E0, xf2_payload)
+        # XF 3: child XF inheriting from parent XF 1 (prot = 0x0001 | (1 << 4) = 0x0011), empty own align/border/fill
+        xf3_payload = struct.pack(
+            "<HHHBBBBHHIH",
+            0, 0, 0x0011,
+            0x00, 0, 0, 0,
+            0, 0, 0, 0,
+        )
+        xf3 = _rec(0x00E0, xf3_payload)
+        # XFExt (0x087D) overriding XF 1 foreground fill color with 24-bit RGB #2F5597 (ext_type=4, xclrType=2)
+        ext_prop = struct.pack("<HH", 4, 20) + struct.pack("<Hh", 2, 0) + bytes([0x2F, 0x55, 0x97, 0xFF]) + bytes(8)
+        xfext1_payload = struct.pack("<H", 0x087D) + bytes(12) + struct.pack("<HHH", 1, 0, 1) + ext_prop
+        xfext1 = _rec(0x087D, xfext1_payload)
+
+        s0 = "表头指标".encode("utf-16-le")
+        s1 = "北京分行".encode("utf-16-le")
+        s2 = "继承表头".encode("utf-16-le")
+        sst_payload = (
+            struct.pack("<II", 3, 3)
+            + struct.pack("<HB", 4, 1) + s0
+            + struct.pack("<HB", 4, 1) + s1
+            + struct.pack("<HB", 4, 1) + s2
+        )
+        sst = _rec(0x00FC, sst_payload)
+        eof = _rec(0x000A, b"")
+
+        # Worksheet substream: ColInfo (A=24 chars, B=18 chars, C=16 chars with default_xf=2), Row 1 height=30pt
+        bof_ws = _rec(0x0809, struct.pack("<HHHHII", 0x0600, 0x0010, 0x0DBB, 0x07CC, 0, 0x00000600))
+        col_a = _rec(0x007D, struct.pack("<HHHHHH", 0, 0, 24 * 256, 0, 0, 0))
+        col_b = _rec(0x007D, struct.pack("<HHHHHH", 1, 1, 18 * 256, 0, 0, 0))
+        col_c = _rec(0x007D, struct.pack("<HHHHHH", 2, 2, 16 * 256, 2, 0, 0))
+        row1 = _rec(0x0208, struct.pack("<HHHHHHHH", 0, 0, 3, 600, 0, 0, 0, 0))
+        cell_a1 = _rec(0x00FD, struct.pack("<HHHI", 0, 0, 1, 0))  # A1 = "表头指标", xf=1
+        cell_c1 = _rec(0x00FD, struct.pack("<HHHI", 0, 2, 3, 2))  # C1 = "继承表头", xf=3 (inherits from xf=1)
+        cell_a2 = _rec(0x00FD, struct.pack("<HHHI", 1, 0, 0, 1))  # A2 = "北京分行", xf=0
+        blank_b2 = _rec(0x0201, struct.pack("<HHH", 1, 1, 2))     # B2 = BLANK template slot with xf=2
+        merges = _rec(0x00E5, struct.pack("<HHHHH", 1, 0, 0, 0, 1))
+        ws_stream = bof_ws + col_a + col_b + col_c + row1 + cell_a1 + cell_c1 + cell_a2 + blank_b2 + merges + eof
+
+        sn = "分群表".encode("utf-16-le")
+        bs_stub = _rec(0x0085, struct.pack("<IBBBB", 0, 0, 0, len("分群表"), 1) + sn)
+        glob_prefix = bof_glob + codepage + font0 + font1 + xf0 + xf1 + xf2 + xf3 + xfext1
+        ws_offset = len(glob_prefix) + len(bs_stub) + len(sst) + len(eof)
+        boundsheet = _rec(0x0085, struct.pack("<IBBBB", ws_offset, 0, 0, len("分群表"), 1) + sn)
+        wb_stream = (glob_prefix + boundsheet + sst + eof + ws_stream).ljust(4096, b"\x00")
+
+        # Pack into standard 512-byte CFB
+        sec_size = 512
+        n_wb_secs = (len(wb_stream) + sec_size - 1) // sec_size
+        wb_padded = wb_stream.ljust(n_wb_secs * sec_size, b"\x00")
+        fat_entries = [0xFFFFFFFD, 0xFFFFFFFE]
+        for i in range(n_wb_secs):
+            fat_entries.append(0xFFFFFFFE if i == n_wb_secs - 1 else 2 + i + 1)
+        while len(fat_entries) < 128:
+            fat_entries.append(0xFFFFFFFF)
+        fat_sec = struct.pack("<128I", *fat_entries[:128])
+
+        def _dir_e(name: str, etype: int, start_sid: int, size: int, child: int = 0xFFFFFFFF) -> bytes:
+            rn = (name + "\x00").encode("utf-16-le")
+            buf = bytearray(128)
+            buf[0 : len(rn)] = rn
+            struct.pack_into("<H", buf, 64, len(rn))
+            buf[66] = etype
+            buf[67] = 1
+            struct.pack_into("<III", buf, 68, 0xFFFFFFFF, 0xFFFFFFFF, child)
+            struct.pack_into("<I", buf, 116, start_sid)
+            struct.pack_into("<Q", buf, 120, size)
+            return bytes(buf)
+
+        dir_sec = (_dir_e("Root Entry", 5, 0xFFFFFFFE, 0, child=1) + _dir_e("Workbook", 2, 2, len(wb_stream))).ljust(sec_size, b"\x00")
+        hdr = bytearray(sec_size)
+        hdr[0:8] = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+        struct.pack_into("<HHHHHH", hdr, 24, 0x003E, 0x0003, 0xFFFE, 9, 6, 0)
+        struct.pack_into("<IIIIIII", hdr, 44, 1, 1, 0, 4096, 0xFFFFFFFE, 0, 0xFFFFFFFE)
+        struct.pack_into("<I", hdr, 72, 0)
+        struct.pack_into("<109I", hdr, 76, *([0] + [0xFFFFFFFF] * 108))
+        cfb_bytes = bytes(hdr) + fat_sec + dir_sec + wb_padded
+
+        (self.work / "styled_tpl.et").write_bytes(cfb_bytes)
+
+        ops = json.dumps({"sheets": {"分群表": {"update_cells": {"B2": 12345.67}}}})
+        old_cwd = os.getcwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.work)
+            with mock.patch.object(_et_compat, "convert_et_via_soffice", return_value=None), \
+                    redirect_stdout(buf), redirect_stderr(io.StringIO()):
+                rc = edit_xlsx.main(["--input", "styled_tpl.et", "--ops", ops, "--output", "styled_filled.xlsx"])
+        finally:
+            os.chdir(old_cwd)
+        self.assertEqual(rc, 0, buf.getvalue())
+
+        wb = openpyxl.load_workbook(self.work / "styled_filled.xlsx")
+        ws = wb["分群表"]
+        # Header A1 preserved Font, Alignment, Fill, Border
+        self.assertEqual(ws["A1"].font.name, "微软雅黑")
+        self.assertEqual(ws["A1"].font.size, 12.0)
+        self.assertTrue(ws["A1"].font.bold)
+        self.assertTrue((ws["A1"].font.color.rgb or "").endswith("0000FF"))
+        self.assertEqual(ws["A1"].alignment.horizontal, "center")
+        self.assertTrue(ws["A1"].alignment.wrap_text)
+        self.assertEqual(ws["A1"].fill.fill_type, "solid")
+        # XFExt 24-bit RGB override (#2F5597) takes precedence over legacy palette 99CCFF
+        self.assertTrue((ws["A1"].fill.start_color.rgb or "").endswith("2F5597"))
+        self.assertEqual(ws["A1"].border.top.style, "thin")
+        # Child XF 3 on C1 inherits alignment & thin borders from parent XF 1
+        self.assertEqual(ws["C1"].alignment.horizontal, "center")
+        self.assertEqual(ws["C1"].border.top.style, "thin")
+        # Empty cell C2 (no BLANK record) inherits column C's COLINFO default_xf=2 (right align + thin border)
+        self.assertEqual(ws["C2"].alignment.horizontal, "right")
+        self.assertEqual(ws["C2"].border.left.style, "thin")
+        self.assertEqual(ws["A1"].border.bottom.style, "thin")
+        # Filled blank template slot B2 preserved value + original number_format + alignment + border
+        self.assertAlmostEqual(float(ws["B2"].value), 12345.67, places=2)
+        self.assertEqual(ws["B2"].number_format, "#,##0.00")
+        self.assertEqual(ws["B2"].alignment.horizontal, "right")
+        self.assertEqual(ws["B2"].border.left.style, "thin")
+        # Merged header trailing cell B1 (inside A1:B1) propagated outer borders cleanly
+        self.assertEqual(ws["B1"].border.top.style, "thin")
+        self.assertEqual(ws["B1"].border.bottom.style, "thin")
+        self.assertEqual(ws["B1"].border.right.style, "thin")
+        # Row height & Column widths preserved
+        self.assertAlmostEqual(ws.row_dimensions[1].height, 30.0, places=1)
+        self.assertGreaterEqual(ws.column_dimensions["A"].width, 24.0)
+        self.assertGreaterEqual(ws.column_dimensions["B"].width, 18.0)
+        wb.close()
+
+    def test_22_et_save_list_ops_and_dotslash_archive(self):
+        """Verify v2.5.1 fixes: run_py wb.save on .et, edit_xlsx list update_cells, and ./filename archive normalization."""
+        import openpyxl
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "分群表"
+        ws["A1"], ws["B1"] = "机构", "余额"
+        ws["A2"], ws["A3"], ws["A4"] = "一分行", "二分行", "三分行"
+        wb.save(self.work / "tpl_v251.xlsx")
+        wb.close()
+
+        # 1. edit_xlsx accepts update_cells as list of dicts (cell/coord or row+col) and list of pairs,
+        #    and normalizes leading "./" on --output so archiving succeeds cleanly.
+        list_ops = json.dumps({
+            "sheets": {
+                "分群表": {
+                    "update_cells": [
+                        {"cell": "B2", "value": 100.5},
+                        {"row": 3, "col": 2, "value": 200.25},
+                        ["B4", 300.75],
+                    ]
+                }
+            }
+        }, ensure_ascii=False)
+        p_ed = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "tpl_v251.xlsx", "--ops", list_ops, "--output", "./ 示例 1_已填充.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_ed.returncode, 0, p_ed.stderr)
+        res = json.loads(p_ed.stdout)
+        self.assertEqual(res["status"], "ok")
+        # Passed bare-filename check and reached finalize_delivery (no non_bare_output_path warning)
+        self.assertTrue(len(res["data"].get("files", [])) == 1, res)
+        self.assertNotIn("bare filename", str(res["data"].get("archive_warnings", [])))
+
+        wb_out = openpyxl.load_workbook(self.work / " 示例 1_已填充.xlsx", data_only=True)
+        ws_out = wb_out["分群表"]
+        self.assertAlmostEqual(float(ws_out["B2"].value), 100.5, places=2)
+        self.assertAlmostEqual(float(ws_out["B3"].value), 200.25, places=2)
+        self.assertAlmostEqual(float(ws_out["B4"].value), 300.75, places=2)
+        wb_out.close()
+
+        # 2. Subdirectory path with ./sub/file.xlsx is still rejected as non-bare by archive
+        p_sub = _run_cli(
+            "edit_xlsx.py",
+            ["--input", "tpl_v251.xlsx", "--ops", list_ops, "--output", "./sub/not_bare.xlsx"],
+            cwd=self.work,
+        )
+        self.assertEqual(p_sub.returncode, 0, p_sub.stderr)
+        res_sub = json.loads(p_sub.stdout)
+        self.assertEqual(res_sub["data"]["archive_status"], "failed")
+        self.assertIn("bare filename", str(res_sub["data"].get("archive_warnings", [])))
 
 if __name__ == "__main__":
     unittest.main()

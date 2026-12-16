@@ -474,7 +474,7 @@ def _build_task_parser() -> argparse.ArgumentParser:
     edit_p.add_argument("--allow-drop-shapes", action="store_true")
     _add_common_task_flags(edit_p)
 
-    convert_p = commands.add_parser("convert", help="convert between .csv/.tsv and .xlsx/.xltx, verify, and archive")
+    convert_p = commands.add_parser("convert", help="convert between .csv/.tsv, .et/.ett, and .xlsx/.xltx, verify, and archive")
     convert_p.add_argument("source")
     convert_p.add_argument("output")
     convert_p.add_argument("--encoding")

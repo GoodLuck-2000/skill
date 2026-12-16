@@ -4,8 +4,9 @@ openpyxl>=3.0.7
 pandas>=2.3.3
 markitdown>=0.1.5
 defusedxml>=0.7.1
-# Optional for legacy binary .xls reading in inspect_xlsx.py:
+# Optional for legacy binary .xls / CFB .et / .ett reading and conversion:
 # xlrd>=1.2.0
+# python-calamine>=0.2.0
 # Requires Python >=3.7 with standard-library zlib and xml/expat.
 # Formula recalculation requires LibreOffice (soffice) via scripts/office/soffice.py (skipped cleanly if absent).
 # Automatic task controller requires POSIX file locks (fcntl) and dir_fd/O_NOFOLLOW operations.

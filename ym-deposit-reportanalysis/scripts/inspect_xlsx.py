@@ -1,4 +1,4 @@
-"""Inspect .xlsx/.xlsm/.xltx/.csv/.tsv/.xls spreadsheets safely with summary and bounded slices."""
+"""Inspect .xlsx/.xlsm/.xltx/.et/.ett/.csv/.tsv/.xls spreadsheets safely with summary and bounded slices."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import io
 import json
 import math
 from pathlib import Path
+import posixpath
 import re
 import sys
 import zipfile
@@ -21,6 +22,17 @@ if __package__ in (None, ""):
 
 # pylint: disable=wrong-import-position
 from _bootstrap import DependencyError, bootstrap, require_package
+from _et_compat import (
+    WPS_EXCEL_SUFFIXES,
+    WPS_TEXT_SUFFIXES,
+    UnsupportedETError,
+    cfb_sheets_to_inspect_payload,
+    describe_et_capabilities,
+    inspect_cfb_or_zip_et,
+    inspect_et_grid_fallback,
+    prepare_et_workbook,
+    sniff_et_format,
+)
 from _inspect_fallbacks import (
     CELL_COORD_RE,
     CFB_SIGNATURE,
@@ -28,13 +40,14 @@ from _inspect_fallbacks import (
     InspectQuery,
     build_grid_summary_and_slice,
     col_to_index,
-    collect_preview_rows,
+    collect_sparse_preview_rows,
     grid_cell_value,
     inspect_csv,
     inspect_xls,
     null_cell_getter,
     parse_cols_spec,
     parse_rows_spec,
+    parse_xml_bytes,
     resolve_sheet_name,
 )
 from office.runtime import check_runtime
@@ -49,7 +62,7 @@ from xlsx_delivery import (
 
 bootstrap()
 
-UNSUPPORTED_WPS_SUFFIXES = {".wps", ".et", ".ett"}
+UNSUPPORTED_WPS_SUFFIXES = WPS_TEXT_SUFFIXES
 _INSPECT_OPTION_KEYS = frozenset({"cols", "unmerge_fill", "max_cell_len"})
 _ZIP_MERGE_RE = re.compile(rb'<(?:\w+:)?mergeCell\b[^>]*\bref="([^"]+)"')
 _ZIP_DIM_RE = re.compile(rb'<(?:\w+:)?dimension\b[^>]*\bref="([^"]+)"')
@@ -91,7 +104,7 @@ def _load_ooxml_shared_strings(zf: zipfile.ZipFile, norm_to_raw: dict[str, str])
     shared_strings: list[str] = []
     if "xl/sharedstrings.xml" not in norm_to_raw:
         return shared_strings
-    sst_root = ET.fromstring(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
+    sst_root = parse_xml_bytes(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
     for si in sst_root:
         if si.tag.rsplit("}", 1)[-1] != "si":
             continue
@@ -108,24 +121,26 @@ def _load_ooxml_shared_strings(zf: zipfile.ZipFile, norm_to_raw: dict[str, str])
 
 def _load_ooxml_sheet_entries(
     zf: zipfile.ZipFile, norm_to_raw: dict[str, str]
-) -> list[tuple[str, str | None]]:
+) -> list[tuple[str, str | None, str]]:
     rels_map: dict[str, str] = {}
     if "xl/_rels/workbook.xml.rels" in norm_to_raw:
-        rels_root = ET.fromstring(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
+        rels_root = parse_xml_bytes(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
         for rel in rels_root:
             rid = rel.get("Id")
             tgt = (rel.get("Target") or "").replace("\\", "/").lstrip("/")
             if rid and tgt:
-                rels_map[rid] = (tgt if tgt.startswith("xl/") else f"xl/{tgt}").lower()
+                joined = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+                rels_map[rid] = posixpath.normpath(joined).lstrip("./").lower()
 
-    sheet_entries: list[tuple[str, str | None]] = []
+    sheet_entries: list[tuple[str, str | None, str]] = []
     if "xl/workbook.xml" in norm_to_raw:
-        wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
+        wb_root = parse_xml_bytes(zf.read(norm_to_raw["xl/workbook.xml"]))
         for elem in wb_root.iter():
             if elem.tag.rsplit("}", 1)[-1] == "sheet":
                 sname = elem.get("name", "")
                 rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "id"), None)
-                sheet_entries.append((sname, rels_map.get(rid or "")))
+                sstate = elem.get("state") or "visible"
+                sheet_entries.append((sname, rels_map.get(rid or ""), sstate))
     return sheet_entries
 
 
@@ -137,10 +152,15 @@ def _parse_ooxml_numeric(raw_txt: str) -> object:
         return raw_txt
 
 
-def _decode_ooxml_cell(elem, shared_strings: list[str]) -> tuple[int, int, object, bool] | None:
-    match = CELL_COORD_RE.match(elem.get("r", ""))
-    if not match:
-        return None
+def _decode_ooxml_cell(
+    elem, shared_strings: list[str], pos_hint: tuple[int, int] = (0, 0)
+) -> tuple[int, int, object, bool]:
+    match = CELL_COORD_RE.match((elem.get("r") or "").strip())
+    if match:
+        r_idx, c_idx = int(match.group(2)), col_to_index(match.group(1))
+    else:
+        r_idx = max(1, pos_hint[0])
+        c_idx = pos_hint[1] + 1
     children = {child.tag.rsplit("}", 1)[-1]: child for child in elem}
     f_el, v_el, is_el = children.get("f"), children.get("v"), children.get("is")
     has_formula = f_el is not None and bool((f_el.text or "").strip())
@@ -162,7 +182,7 @@ def _decode_ooxml_cell(elem, shared_strings: list[str]) -> tuple[int, int, objec
             val = _parse_ooxml_numeric(v_el.text.strip())
     elif f_el is not None and f_el.text:
         val = "=" + f_el.text
-    return int(match.group(2)), col_to_index(match.group(1)), val, has_formula
+    return r_idx, c_idx, val, has_formula
 
 
 def _consume_ooxml_elem(elem, shared_strings: list[str], state: dict) -> None:
@@ -176,11 +196,15 @@ def _consume_ooxml_elem(elem, shared_strings: list[str], state: dict) -> None:
                 state["merge_bounds"].append(bounds)
                 state["max_r"] = max(state["max_r"], bounds[1])
                 state["max_c"] = max(state["max_c"], bounds[3])
+    elif tag == "row":
+        r_attr = (elem.get("r") or "").strip()
+        state["cur_row"] = int(r_attr) if r_attr.isdigit() else (state["cur_row"] + 1)
+        state["cur_col"] = 0
     elif tag == "c":
-        parsed = _decode_ooxml_cell(elem, shared_strings)
-        if parsed is None:
-            return
-        r_idx, c_idx, val, has_formula = parsed
+        r_idx, c_idx, val, has_formula = _decode_ooxml_cell(
+            elem, shared_strings, (state["cur_row"], state["cur_col"])
+        )
+        state["cur_row"], state["cur_col"] = r_idx, c_idx
         state["formula_count"] += int(has_formula)
         if val is not None:
             state["grid"][(r_idx, c_idx)] = val
@@ -188,21 +212,25 @@ def _consume_ooxml_elem(elem, shared_strings: list[str], state: dict) -> None:
             state["max_c"] = max(state["max_c"], c_idx)
 
 
-def _parse_ooxml_ws_meta(raw_xml: bytes, sname: str, shared_strings: list[str], max_cell_len: int) -> dict:
+def _parse_ooxml_ws_meta(
+    raw_xml: bytes, sname: str, shared_strings: list[str], max_cell_len: int, *, sheet_state: str = "visible"
+) -> dict:
     state: dict = {
         "grid": {}, "merges": [], "merge_bounds": [], "formula_count": 0, "max_r": 0, "max_c": 0,
+        "cur_row": 0, "cur_col": 0,
     }
-    for elem in ET.fromstring(raw_xml).iter():
+    for elem in parse_xml_bytes(raw_xml).iter():
         _consume_ooxml_elem(elem, shared_strings, state)
 
     getter = partial(grid_cell_value, state["grid"])
-    preview, _ = collect_preview_rows(state["max_r"], state["max_c"], getter, max_cell_len)
+    preview, data_max_col = collect_sparse_preview_rows(state["grid"], max_cell_len)
     return {
         "name": sname,
+        **({"sheet_state": sheet_state} if sheet_state != "visible" else {}),
         "max_row": state["max_r"],
         "max_col": state["max_c"],
-        "data_max_row": state["max_r"],
-        "data_max_col": state["max_c"],
+        "data_max_row": max((r for (r, _c) in state["grid"]), default=min(state["max_r"], 200)),
+        "data_max_col": data_max_col or min(state["max_c"], MAX_DEFAULT_SLICE_COLS),
         "merges": state["merges"],
         "merge_bounds": state["merge_bounds"],
         "formula_count": state["formula_count"],
@@ -214,24 +242,30 @@ def _parse_ooxml_ws_meta(raw_xml: bytes, sname: str, shared_strings: list[str], 
 def _fallback_sheet_meta(
     zf: zipfile.ZipFile,
     norm_to_raw: dict[str, str],
-    sheet_spec: tuple[int, str, str | None],
+    sheet_spec: tuple[int, str, str | None, str],
     shared_strings: list[str],
     max_cell_len: int,
 ) -> dict:
-    idx, sname, tgt_norm = sheet_spec
+    idx, sname, tgt_norm, sstate = sheet_spec
     if not tgt_norm or tgt_norm not in norm_to_raw:
         guess = f"xl/worksheets/sheet{idx}.xml"
         tgt_norm = guess if guess in norm_to_raw else None
     if tgt_norm and "chartsheet" in tgt_norm:
         return {
-            "name": sname, "sheet_type": "chartsheet", "max_row": 0, "max_col": 0,
+            "name": sname, "sheet_type": "chartsheet",
+            **({"sheet_state": sstate} if sstate != "visible" else {}),
+            "max_row": 0, "max_col": 0,
             "data_max_row": 0, "data_max_col": 0, "merges": [], "merge_bounds": [],
             "formula_count": 0, "preview_rows": [], "cell_getter": null_cell_getter,
         }
     if tgt_norm and tgt_norm in norm_to_raw:
-        return _parse_ooxml_ws_meta(zf.read(norm_to_raw[tgt_norm]), sname, shared_strings, max_cell_len)
+        return _parse_ooxml_ws_meta(
+            zf.read(norm_to_raw[tgt_norm]), sname, shared_strings, max_cell_len, sheet_state=sstate
+        )
     return {
-        "name": sname, "max_row": 0, "max_col": 0, "data_max_row": 0, "data_max_col": 0,
+        "name": sname,
+        **({"sheet_state": sstate} if sstate != "visible" else {}),
+        "max_row": 0, "max_col": 0, "data_max_row": 0, "data_max_col": 0,
         "merges": [], "merge_bounds": [], "formula_count": 0, "preview_rows": [],
         "cell_getter": null_cell_getter,
     }
@@ -243,10 +277,10 @@ def _inspect_xlsx_xml_fallback(path: Path, features: dict, query: InspectQuery) 
         norm_to_raw = {n.replace("\\", "/").lstrip("./").lower(): n for n in zf.namelist()}
         shared_strings = _load_ooxml_shared_strings(zf, norm_to_raw)
         sheet_entries = _load_ooxml_sheet_entries(zf, norm_to_raw)
-        sheet_names = [s for s, _ in sheet_entries]
+        sheet_names = [s for s, _, _ in sheet_entries]
         sheets_meta = [
-            _fallback_sheet_meta(zf, norm_to_raw, (idx, sname, tgt), shared_strings, query.max_cell_len)
-            for idx, (sname, tgt) in enumerate(sheet_entries, start=1)
+            _fallback_sheet_meta(zf, norm_to_raw, (idx, sname, tgt, sstate), shared_strings, query.max_cell_len)
+            for idx, (sname, tgt, sstate) in enumerate(sheet_entries, start=1)
         ]
 
     extra = {
@@ -298,7 +332,7 @@ def _scan_xlsx_zip_sheets(path: Path) -> dict[str, dict]:
             if "xl/workbook.xml" not in norm_to_raw:
                 return info_map
             sheet_entries = _load_ooxml_sheet_entries(zf, norm_to_raw)
-            for idx, (sname, tgt_norm) in enumerate(sheet_entries, start=1):
+            for idx, (sname, tgt_norm, _sstate) in enumerate(sheet_entries, start=1):
                 if not tgt_norm or tgt_norm not in norm_to_raw:
                     guess = f"xl/worksheets/sheet{idx}.xml"
                     tgt_norm = guess if guess in norm_to_raw else None
@@ -357,9 +391,7 @@ def _openpyxl_preview_meta(wb_pair: tuple, sname: str, dims: tuple, zmeta: dict,
     scan_c = min(max_col or MAX_DEFAULT_SLICE_COLS, MAX_DEFAULT_SLICE_COLS)
     scan_r = min(max_row, 80) if max_row > 0 else 80
     preview_grid = _stream_openpyxl_grid(wb_pair[0], wb_pair[1], sname, (1, scan_r, scan_c))
-    preview, data_max_col = collect_preview_rows(
-        scan_r, scan_c, partial(grid_cell_value, preview_grid), max_cell_len
-    )
+    preview, data_max_col = collect_sparse_preview_rows(preview_grid, max_cell_len)
     return {
         "name": sname,
         "max_row": max_row,
@@ -411,10 +443,12 @@ def _make_openpyxl_sheet_meta(
     wb_pair: tuple, sname: str, zmeta: dict, query: InspectQuery, *, need_preview: bool
 ) -> dict:
     ws_f = wb_pair[0][sname]
+    sstate = getattr(ws_f, "sheet_state", None) or "visible"
     if not hasattr(ws_f, "iter_rows") or zmeta.get("is_chartsheet"):
         return {
             "name": sname,
             "sheet_type": "chartsheet",
+            **({"sheet_state": sstate} if sstate != "visible" else {}),
             "max_row": 0,
             "max_col": 0,
             "data_max_row": 0,
@@ -426,9 +460,14 @@ def _make_openpyxl_sheet_meta(
             "cell_getter": null_cell_getter,
         }
     dims = _resolve_openpyxl_dims(ws_f, zmeta)
-    if need_preview:
-        return _openpyxl_preview_meta(wb_pair, sname, dims, zmeta, query.max_cell_len)
-    return _openpyxl_slice_meta(wb_pair, sname, dims, zmeta, query)
+    meta = (
+        _openpyxl_preview_meta(wb_pair, sname, dims, zmeta, query.max_cell_len)
+        if need_preview
+        else _openpyxl_slice_meta(wb_pair, sname, dims, zmeta, query)
+    )
+    if sstate != "visible":
+        meta["sheet_state"] = sstate
+    return meta
 
 
 def _inspect_excel(path: Path, query: InspectQuery) -> dict:
@@ -474,6 +513,48 @@ def _inspect_excel(path: Path, query: InspectQuery) -> dict:
         wb_v.close()
 
 
+def _inspect_et_spreadsheet(path: Path, query: InspectQuery) -> dict:
+    kind = sniff_et_format(path)
+    suffix_label = path.suffix.lower().lstrip(".") or "et"
+    if kind == "ooxml_zip":
+        with prepare_et_workbook(path, for_edit=False) as prep:
+            res = _inspect_excel(prep.path, query)
+            res["file"] = path.name
+            res["format"] = f"{suffix_label}-ooxml"
+            res["conversion_backend"] = prep.backend
+            if query.mode == "summary":
+                res["et_capabilities"] = describe_et_capabilities(path, prep.backend, lossy=prep.lossy)
+            if prep.warning:
+                res["warnings"] = [prep.warning]
+            return res
+    if kind == "cfb_encrypted":
+        raise UnsupportedETError(
+            f"输入文件 {path.name!r} 已启用密码加密保护，沙箱无法直接解密；"
+            "请先在 WPS 中取消密码并另存为未加密的 .xlsx 后重新上传。"
+        )
+    if kind in ("cfb", "other_zip"):
+        mode, obj = inspect_cfb_or_zip_et(path, kind, for_edit=False)
+        if mode == "prepared":
+            with obj as prep:
+                res = _inspect_excel(prep.path, query)
+                res["file"] = path.name
+                res["format"] = f"{suffix_label}-{'ooxml' if prep.backend == 'cfb-ooxml' else prep.backend}"
+                res["conversion_backend"] = prep.backend
+                if query.mode == "summary":
+                    res["et_capabilities"] = describe_et_capabilities(path, prep.backend, lossy=prep.lossy)
+                if prep.warning:
+                    res["warnings"] = [prep.warning]
+                return res
+        backend, raw_sheets = obj
+        return cfb_sheets_to_inspect_payload(path, backend, raw_sheets, query)
+    if kind in ("html", "xml2003", "text"):
+        return inspect_et_grid_fallback(path, kind, query)
+    raise UnsupportedETError(
+        f"无法识别 {path.name!r} 的 .et/.ett 文件格式（非 OOXML、CFB 或文本表格）；"
+        "请在 WPS 中另存为 .xlsx 后重新上传。"
+    )
+
+
 def inspect_file(
     file_path: str | Path,
     *,
@@ -482,7 +563,7 @@ def inspect_file(
     rows: str = "1:20",
     **options,
 ) -> dict:
-    """Inspect .xlsx/.xlsm/.xltx/.csv/.tsv/.xls spreadsheets safely with bounded slices."""
+    """Inspect .xlsx/.xlsm/.xltx/.et/.ett/.csv/.tsv/.xls spreadsheets safely with bounded slices."""
     unknown = set(options) - _INSPECT_OPTION_KEYS
     if unknown:
         bad = next(iter(sorted(unknown)))
@@ -506,16 +587,18 @@ def inspect_file(
         )
     suffix = path.suffix.lower()
     if suffix in UNSUPPORTED_WPS_SUFFIXES:
-        raise ValueError("不支持读取 WPS 格式：.wps 使用 wps skill，.et/.ett 使用 et skill")
+        raise ValueError("不支持读取 WPS 文字格式：.wps 请使用 wps skill")
 
-    if suffix == ".xls":
+    if suffix in WPS_EXCEL_SUFFIXES:
+        result = _inspect_et_spreadsheet(path, query)
+    elif suffix == ".xls":
         result = inspect_xls(path, query)
     else:
         with path.open("rb") as fh:
             if fh.read(8) == CFB_SIGNATURE:
                 raise ValueError(
                     "输入文件为 CFB 二进制容器（非原生 OOXML）；若为旧版 .xls 请使用 .xls 扩展名，"
-                    "若为加密文件请先解密，若为 WPS/ET 请交给对应技能处理"
+                    "若为加密文件请先解密，若为 WPS/ET 请使用 .et/.ett 扩展名或另存为 .xlsx"
                 )
         if suffix in TABULAR_SUFFIXES:
             result = inspect_csv(path, query)
@@ -572,8 +655,8 @@ def _parse_range_arg(range_spec: str) -> tuple[str | None, str | None, str | Non
 
 def _build_inspect_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("file_pos", nargs="?", help="target .xlsx/.xlsm/.xltx/.csv/.tsv/.xls file path")
-    parser.add_argument("--file", type=str, help="target .xlsx/.xlsm/.xltx/.csv/.tsv/.xls file path")
+    parser.add_argument("file_pos", nargs="?", help="target .xlsx/.xlsm/.xltx/.et/.ett/.csv/.tsv/.xls file path")
+    parser.add_argument("--file", type=str, help="target .xlsx/.xlsm/.xltx/.et/.ett/.csv/.tsv/.xls file path")
     parser.add_argument("--mode", choices=("summary", "slice"), default=None)
     parser.add_argument("--sheet", help="target sheet name (defaults to first sheet)")
     parser.add_argument("--rows", default=None, help="1-based inclusive row range, e.g. 1:20")

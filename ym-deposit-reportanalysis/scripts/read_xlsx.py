@@ -1,4 +1,4 @@
-"""Read XLSX/XLSM/XLTX/CSV/TSV spreadsheets safely with coordinates, formulas, values, and self-checks."""
+"""Read XLSX/XLSM/XLTX/ET/ETT/CSV/TSV spreadsheets safely with coordinates, formulas, values, and self-checks."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ import json
 import math
 import os
 from pathlib import Path
+import posixpath
 import re
 import stat
 import sys
 import tempfile
 import zipfile
-from xml.etree import ElementTree as ET
 
 if __package__ in (None, ""):
     _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
@@ -24,6 +24,8 @@ if __package__ in (None, ""):
 
 # pylint: disable=wrong-import-position
 from _bootstrap import DependencyError, bootstrap, require_package
+from _et_compat import COMPAT_EXCEL_SUFFIXES, WPS_EXCEL_SUFFIXES, WPS_TEXT_SUFFIXES, UnsupportedETError, prepare_et_workbook
+from _inspect_fallbacks import index_to_col, parse_xml_bytes
 from archive_delivery import finalize_delivery, validate_delivery_output, validate_input_path
 from office.runtime import check_runtime
 from xlsx_delivery import (
@@ -39,8 +41,8 @@ from xlsx_delivery import (
 bootstrap()
 
 CFB_SIGNATURE = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
-UNSUPPORTED_WPS_SUFFIXES = {".wps", ".et", ".ett"}
-LEGACY_EXCEL_SUFFIXES = {".xls", ".xlt", ".xlsb"}
+UNSUPPORTED_WPS_SUFFIXES = WPS_TEXT_SUFFIXES
+LEGACY_EXCEL_SUFFIXES = {".xlt", ".xlsb"}
 _READ_OPTION_KEYS = frozenset({"max_rows", "offset", "include_styles"})
 
 
@@ -61,7 +63,7 @@ class UnsupportedInputError(ValueError):
 
 
 WPS_UNSUPPORTED_MESSAGE = (
-    "不支持读取 WPS 格式：.wps 使用 wps skill，.et/.ett 使用 et skill；"
+    "不支持读取 WPS 文字格式：.wps 请使用 wps skill；"
     "请依据实际主入口定位，本读取器不会自动调用。"
 )
 
@@ -82,10 +84,10 @@ def _check_native_input(path: Path) -> None:
         prefix = os.read(descriptor, 8)
     finally:
         os.close(descriptor)
-    if prefix == CFB_SIGNATURE:
+    if suffix not in COMPAT_EXCEL_SUFFIXES and prefix == CFB_SIGNATURE:
         raise UnsupportedInputError(
-            "不支持读取 CFB 二进制文件（如旧版 .xls 或伪装后缀的 WPS/ET 文件）；"
-            "请按实际内容确认来源并使用对应工具处理。"
+            "不支持读取 CFB 二进制文件（如旧版 .xls 或伪装后缀文件）；"
+            "请按实际内容确认来源，若为 WPS 表格请使用 .et/.ett 扩展名或转换为 .xlsx。"
         )
 
 
@@ -100,8 +102,10 @@ def _check_reader() -> int:
 
 
 def _json_safe(value):
-    if value is None or isinstance(value, (bool, int, float, str)):
+    if value is None or isinstance(value, (bool, int, str)):
         return value
+    if isinstance(value, float):
+        return None if (math.isnan(value) or math.isinf(value)) else value
     if isinstance(value, (datetime.datetime, datetime.date, datetime.time)):
         return value.isoformat()
     if hasattr(value, "text"):  # e.g. openpyxl ArrayFormula or CellRichText
@@ -143,7 +147,7 @@ def _load_xml_shared_strings(zf: zipfile.ZipFile, norm_to_raw: dict[str, str]) -
     shared_strings: list[str] = []
     if "xl/sharedstrings.xml" not in norm_to_raw:
         return shared_strings
-    sst_root = ET.fromstring(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
+    sst_root = parse_xml_bytes(zf.read(norm_to_raw["xl/sharedstrings.xml"]))
     for si in sst_root:
         if si.tag.rsplit("}", 1)[-1] != "si":
             continue
@@ -160,25 +164,27 @@ def _load_xml_shared_strings(zf: zipfile.ZipFile, norm_to_raw: dict[str, str]) -
 
 def _load_xml_rels_and_sheets(
     zf: zipfile.ZipFile, norm_to_raw: dict[str, str]
-) -> tuple[list[tuple[str, str | None]], list[str]]:
+) -> tuple[list[tuple[str, str | None, str]], list[str]]:
     rels_map: dict[str, str] = {}
     if "xl/_rels/workbook.xml.rels" in norm_to_raw:
-        rels_root = ET.fromstring(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
+        rels_root = parse_xml_bytes(zf.read(norm_to_raw["xl/_rels/workbook.xml.rels"]))
         for rel in rels_root:
             rid = rel.get("Id")
             tgt = (rel.get("Target") or "").replace("\\", "/").lstrip("/")
             if rid and tgt:
-                rels_map[rid] = (tgt if tgt.startswith("xl/") else f"xl/{tgt}").lower()
+                joined = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+                rels_map[rid] = posixpath.normpath(joined).lstrip("./").lower()
 
-    wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
-    sheet_entries: list[tuple[str, str | None]] = []
+    wb_root = parse_xml_bytes(zf.read(norm_to_raw["xl/workbook.xml"]))
+    sheet_entries: list[tuple[str, str | None, str]] = []
     defined_names: list[str] = []
     for elem in wb_root.iter():
         tag = elem.tag.rsplit("}", 1)[-1]
         if tag == "sheet":
             sname = elem.get("name", "")
             rid = next((v for k, v in elem.attrib.items() if k.endswith("}id") or k == "id"), None)
-            sheet_entries.append((sname, rels_map.get(rid or "")))
+            sstate = elem.get("state") or "visible"
+            sheet_entries.append((sname, rels_map.get(rid or ""), sstate))
         elif tag == "definedName" and elem.get("name"):
             defined_names.append(elem.get("name", ""))
     return sheet_entries, defined_names
@@ -208,22 +214,24 @@ def _decode_xml_cell_value(ctype: str, v_el, is_el, shared_strings: list[str]) -
     return raw_txt if ctype in ("str", "e") else _parse_xml_number(raw_txt)
 
 
-def _parse_xml_cell_elem(elem, shared_strings: list[str]) -> dict | None:
-    coord = elem.get("r", "")
-    match = _CELL_COORD_RE.match(coord)
-    if not match:
-        return None
+def _parse_xml_cell_elem(elem, shared_strings: list[str], pos_hint: tuple[int, int] = (0, 0)) -> dict:
+    raw_coord = (elem.get("r") or "").strip()
+    match = _CELL_COORD_RE.match(raw_coord)
+    if match:
+        r_idx, c_idx = int(match.group(2)), _col_to_index(match.group(1))
+        coord = raw_coord
+    else:
+        r_idx, c_idx = max(1, pos_hint[0]), pos_hint[1] + 1
+        coord = f"{index_to_col(c_idx)}{r_idx}"
     children = {child.tag.rsplit("}", 1)[-1]: child for child in elem}
     f_el = children.get("f")
     formula = ("=" + f_el.text) if (f_el is not None and f_el.text) else None
     v_val = _decode_xml_cell_value(
         elem.get("t", ""), children.get("v"), children.get("is"), shared_strings
     )
-    if formula is None and v_val is None:
-        return None
     return {
-        "r_idx": int(match.group(2)),
-        "c_idx": _col_to_index(match.group(1)),
+        "r_idx": r_idx,
+        "c_idx": c_idx,
         "coord": coord,
         "formula": formula,
         "value": v_val,
@@ -235,13 +243,19 @@ def _record_xml_ws_elem(elem, sname: str, shared_strings: list[str], state: dict
     if tag == "mergeCell" and elem.get("ref"):
         state["merges"].append(elem.get("ref", ""))
         return
+    if tag == "row":
+        r_attr = (elem.get("r") or "").strip()
+        state["cur_row"] = int(r_attr) if r_attr.isdigit() else (state["cur_row"] + 1)
+        state["cur_col"] = 0
+        return
     if tag != "c":
         return
-    parsed = _parse_xml_cell_elem(elem, shared_strings)
-    if parsed is None:
-        return
+    parsed = _parse_xml_cell_elem(elem, shared_strings, (state["cur_row"], state["cur_col"]))
+    state["cur_row"], state["cur_col"] = parsed["r_idx"], parsed["c_idx"]
     formula = parsed["formula"]
     v_val = parsed["value"]
+    if formula is None and v_val is None:
+        return
     if formula is not None:
         state["formulas"] += 1
         if v_val is None:
@@ -264,20 +278,23 @@ def _collect_xml_sheet_data(
         "rows_map": {},
         "max_r": 0,
         "max_c": 0,
+        "cur_row": 0,
+        "cur_col": 0,
         "formulas": 0,
         "uncached": 0,
         "error_cells": error_cells,
     }
-    for elem in ET.fromstring(raw_xml).iter():
+    for elem in parse_xml_bytes(raw_xml).iter():
         _record_xml_ws_elem(elem, sname, shared_strings, state)
     return state
 
 
-def _build_xml_sheet_entry(sname: str, parsed_ws: dict, opts: _ExcelReadOptions) -> dict:
+def _build_xml_sheet_entry(sname: str, sstate: str, parsed_ws: dict, opts: _ExcelReadOptions) -> dict:
     max_r = parsed_ws["max_r"]
     max_c = parsed_ws["max_c"]
     sheet_entry: dict = {
         "name": sname,
+        **({"sheet_state": sstate} if sstate != "visible" else {}),
         "max_row": max_r,
         "max_column": max_c,
         "formula_count": parsed_ws["formulas"],
@@ -307,11 +324,11 @@ def _build_xml_sheet_entry(sname: str, parsed_ws: dict, opts: _ExcelReadOptions)
 def _read_single_xml_sheet_entry(
     zf: zipfile.ZipFile,
     norm_to_raw: dict[str, str],
-    sheet_spec: tuple[int, str, str | None],
+    sheet_spec: tuple[int, str, str | None, str],
     shared_strings: list[str],
     state: dict,
 ) -> dict:
-    idx, sname, tgt_norm = sheet_spec
+    idx, sname, tgt_norm, sstate = sheet_spec
     if not tgt_norm or tgt_norm not in norm_to_raw:
         guess = f"xl/worksheets/sheet{idx}.xml"
         tgt_norm = guess if guess in norm_to_raw else None
@@ -319,6 +336,7 @@ def _read_single_xml_sheet_entry(
         return {
             "name": sname,
             "sheet_type": "chartsheet",
+            **({"sheet_state": sstate} if sstate != "visible" else {}),
             "max_row": 0,
             "max_column": 0,
             "formula_count": 0,
@@ -333,17 +351,21 @@ def _read_single_xml_sheet_entry(
     )
     state["total_formulas"] += parsed_ws["formulas"]
     state["uncached_formulas"] += parsed_ws["uncached"]
-    return _build_xml_sheet_entry(sname, parsed_ws, state["opts"])
+    return _build_xml_sheet_entry(sname, sstate, parsed_ws, state["opts"])
 
 
 def _collect_xml_workbook_sheets(
     zf: zipfile.ZipFile, norm_to_raw: dict[str, str], shared_strings: list[str], opts: _ExcelReadOptions
 ) -> dict:
     sheet_entries, defined_names = _load_xml_rels_and_sheets(zf, norm_to_raw)
-    all_sheet_names = [s for s, _ in sheet_entries]
+    all_sheet_names = [s for s, _, _ in sheet_entries]
     if opts.sheet_name and opts.sheet_name not in all_sheet_names:
         raise ValueError(f"Worksheet not found: {opts.sheet_name!r}")
-    selected = [(s, t) for s, t in sheet_entries if (not opts.sheet_name or s == opts.sheet_name)]
+    selected = [
+        (idx, s, t, st)
+        for idx, (s, t, st) in enumerate(sheet_entries, start=1)
+        if (not opts.sheet_name or s == opts.sheet_name)
+    ]
 
     state: dict = {
         "total_formulas": 0,
@@ -352,8 +374,8 @@ def _collect_xml_workbook_sheets(
         "opts": opts,
     }
     sheets_out = [
-        _read_single_xml_sheet_entry(zf, norm_to_raw, (idx, sname, tgt_norm), shared_strings, state)
-        for idx, (sname, tgt_norm) in enumerate(selected, start=1)
+        _read_single_xml_sheet_entry(zf, norm_to_raw, (idx, sname, tgt_norm, sstate), shared_strings, state)
+        for idx, sname, tgt_norm, sstate in selected
     ]
     return {
         "all_sheet_names": all_sheet_names,
@@ -483,10 +505,12 @@ def _slice_openpyxl_rows(
 def _inspect_openpyxl_sheet(
     ws_f, ws_v, sname: str, opts: _ExcelReadOptions, error_cells: list[str]
 ) -> dict:
+    sstate = getattr(ws_f, "sheet_state", None) or "visible"
     if not hasattr(ws_f, "merged_cells") or not hasattr(ws_f, "iter_rows"):
         return {
             "name": sname,
             "sheet_type": "chartsheet",
+            **({"sheet_state": sstate} if sstate != "visible" else {}),
             "max_row": 0,
             "max_column": 0,
             "formula_count": 0,
@@ -498,6 +522,7 @@ def _inspect_openpyxl_sheet(
     sheet_formulas, sheet_uncached = _count_sheet_formulas(ws_f, sname, cached_grid, error_cells)
     sheet_entry: dict = {
         "name": sname,
+        **({"sheet_state": sstate} if sstate != "visible" else {}),
         "max_row": ws_f.max_row,
         "max_column": ws_f.max_column,
         "formula_count": sheet_formulas,
@@ -668,11 +693,19 @@ def read_file(
     _check_native_input(path)
     validate_input_path(path)
     suffix = path.suffix.lower()
-    if suffix not in EXCEL_SUFFIXES | TABULAR_SUFFIXES:
-        raise UnsupportedInputError(f"不支持的文件格式 {suffix}；仅支持 .xlsx/.xlsm/.xltx/.csv/.tsv")
+    if suffix not in EXCEL_SUFFIXES | COMPAT_EXCEL_SUFFIXES | TABULAR_SUFFIXES:
+        raise UnsupportedInputError(f"不支持的文件格式 {suffix}；仅支持 .xlsx/.xlsm/.xltx/.et/.ett/.xls/.csv/.tsv")
 
     if suffix in TABULAR_SUFFIXES:
         data = _read_tabular(path, summary=opts.summary, max_rows=opts.max_rows, offset=opts.offset)
+    elif suffix in COMPAT_EXCEL_SUFFIXES:
+        with prepare_et_workbook(path, for_edit=False) as prep:
+            data = _read_excel(prep.path, opts)
+            data["file"] = path.name
+            data["source_format"] = suffix.lstrip(".")
+            data["conversion_backend"] = prep.backend
+            if prep.warning:
+                data["warnings"] = [prep.warning]
     else:
         data = _read_excel(path, opts)
     if resolved_file:
@@ -686,7 +719,7 @@ read_xlsx = read_file
 
 def _build_read_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("input", type=Path, nargs="?", help="input .xlsx, .xlsm, .xltx, .csv, or .tsv file")
+    parser.add_argument("input", type=Path, nargs="?", help="input .xlsx, .xlsm, .xltx, .et, .ett, .csv, or .tsv file")
     parser.add_argument("--check", action="store_true", help="check read-only runtime support without output probes")
     parser.add_argument("-o", "--output", help="save extracted output to a bare filename in task root")
     parser.add_argument("--delivery", action="store_true", help="archive saved -o output and emit JSON delivery summary")
@@ -721,9 +754,9 @@ def _execute_read_cli(args: argparse.Namespace) -> int:
     if args.format == "text":
         text = _render_text(data)
     elif args.output:
-        text = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+        text = json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     else:
-        text = json.dumps(data, ensure_ascii=False, separators=(",", ":")) + "\n"
+        text = json.dumps(data, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
     if 0 < args.max_output_chars < len(text) and not args.output:
         raise ValueError(
             f"Output ({len(text)} chars) exceeds --max-output-chars={args.max_output_chars}; "
@@ -758,7 +791,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         return _execute_read_cli(args)
-    except UnsupportedInputError as exc:
+    except (UnsupportedInputError, UnsupportedETError) as exc:
         if args.format == "json":
             print(json.dumps({"status": "unsupported", "message": str(exc)}, ensure_ascii=False))
         else:
@@ -767,7 +800,7 @@ def main(argv: list[str] | None = None) -> int:
     except DependencyError as exc:
         print(json.dumps({"status": "error", "error_code": "DEPENDENCY_ERROR", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
-    except (ValueError, OSError) as exc:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         print(json.dumps({"status": "error", "message": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 

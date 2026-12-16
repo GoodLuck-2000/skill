@@ -16,12 +16,15 @@ if __package__ in (None, ""):
         sys.path.insert(0, _SCRIPTS_DIR)
 
 from _bootstrap import DependencyError, bootstrap, require_package  # pylint: disable=wrong-import-position
+from _et_compat import COMPAT_EXCEL_SUFFIXES, WPS_EXCEL_SUFFIXES, prepare_et_workbook  # pylint: disable=wrong-import-position
 from autofit_xlsx import autofit_worksheet  # pylint: disable=wrong-import-position
 from run_xlsx_task import question_id_configuration  # pylint: disable=wrong-import-position
 from xlsx_delivery import (  # pylint: disable=wrong-import-position
+    EXCEL_SUFFIXES,
     coerce_tabular_cell,
     ensure_safe_new_output,
     host_desktop_path_hint,
+    inspect_ooxml_features,
     load_cli_json_arg,
     load_data_source,
     publish_v2_staged_deliverable,
@@ -108,23 +111,53 @@ def _resolve_table_rows(block: dict, protected_sources: list[str]) -> list[list[
 
 def _load_editable_workbook(openpyxl, input_path: Path, dest_path: Path):
     suffix = input_path.suffix.lower()
-    keep_vba = suffix == ".xlsm" or dest_path.suffix.lower() == ".xlsm"
+    dst_suffix = dest_path.suffix.lower()
+    keep_vba = suffix == ".xlsm" or dst_suffix == ".xlsm"
     try:
-        return openpyxl.load_workbook(input_path, data_only=False, keep_vba=keep_vba, rich_text=True)
+        wb = openpyxl.load_workbook(input_path, data_only=False, keep_vba=keep_vba, rich_text=True)
     except TypeError:
-        return openpyxl.load_workbook(input_path, data_only=False, keep_vba=keep_vba)
+        wb = openpyxl.load_workbook(input_path, data_only=False, keep_vba=keep_vba)
+    wb.template = dst_suffix == ".xltx"
+    return wb
+
+
+def _guard_formula_overwrite(ws, anchor, new_val: object, *, allow_overwrite_formula: bool) -> None:
+    if allow_overwrite_formula:
+        return
+    existing = anchor.value
+    existing_formula = existing.text if hasattr(existing, "text") and isinstance(existing.text, str) else existing
+    if isinstance(existing_formula, str) and existing_formula.startswith("="):
+        if isinstance(new_val, str) and new_val.startswith("="):
+            return
+        raise ValueError(
+            f"Refusing to overwrite template formula cell {ws.title}!{anchor.coordinate} "
+            f"({existing_formula!r}) with literal value {new_val!r}; "
+            "skip formula cells or pass allow_overwrite_formula=true explicitly"
+        )
 
 
 def _write_table_rows(
-    ws, rows: list[list], pos: tuple[int, int], style_info: tuple[bool, float | None, list], modified_cols: set[int]
+    ws,
+    rows: list[list],
+    pos: tuple[int, int],
+    style_info: tuple[bool, float | None, list],
+    modified_cols: set[int],
+    *,
+    allow_overwrite_formula: bool = False,
 ) -> None:
     start_row, start_col = pos
     for r_offset, row_vals in enumerate(rows):
         target_r = start_row + r_offset
         if style_info[0]:
             _apply_row_style(ws, target_r, start_col, style_info[1], style_info[2])
+        seen_anchors: set[tuple[int, int]] = set()
         for c_offset, val in enumerate(row_vals):
             anchor = _resolve_anchor_cell(ws, target_r, start_col + c_offset)
+            anchor_key = (anchor.row, anchor.column)
+            if anchor_key in seen_anchors:
+                continue
+            seen_anchors.add(anchor_key)
+            _guard_formula_overwrite(ws, anchor, val, allow_overwrite_formula=allow_overwrite_formula)
             anchor.value = val
             modified_cols.add(anchor.column)
 
@@ -158,6 +191,7 @@ def _apply_write_tables(ws, blocks: list[dict], coordinate_to_tuple, protected_s
             (start_row, start_col),
             (bool(block.get("clone_row_style", True)), row_height, row_styles),
             modified_cols,
+            allow_overwrite_formula=bool(block.get("allow_overwrite_formula", False)),
         )
 
 
@@ -187,21 +221,81 @@ def _collect_formula_columns(ws) -> set[int]:
     return formula_cols
 
 
+def _normalize_update_cells(raw_updates) -> list[tuple[str, object]]:
+    if not raw_updates:
+        return []
+    if isinstance(raw_updates, dict):
+        return list(raw_updates.items())
+    if isinstance(raw_updates, list):
+        pairs: list[tuple[str, object]] = []
+        get_column_letter = None
+        for idx, item in enumerate(raw_updates):
+            if isinstance(item, dict):
+                coord = (
+                    item.get("cell")
+                    or item.get("coord")
+                    or item.get("coordinate")
+                    or item.get("ref")
+                    or item.get("address")
+                )
+                if coord is None and "row" in item and ("col" in item or "column" in item):
+                    if get_column_letter is None:
+                        get_column_letter = require_package("openpyxl.utils", package_name="openpyxl").get_column_letter
+                    col_raw = item.get("col", item.get("column"))
+                    if isinstance(col_raw, int) or (isinstance(col_raw, str) and col_raw.strip().isdigit()):
+                        col_letter = get_column_letter(int(col_raw))
+                    else:
+                        col_letter = str(col_raw).strip().upper()
+                    coord = f"{col_letter}{int(item['row'])}"
+                if coord is None:
+                    raise ValueError(
+                        f"update_cells[{idx}] object must specify 'cell'/'coord' (or 'row'+'col') and 'value', "
+                        'or pass update_cells as an object like {"B2": 123.45}'
+                    )
+                val = item["value"] if "value" in item else item.get("val")
+                pairs.append((str(coord), val))
+            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                pairs.append((str(item[0]), item[1]))
+            else:
+                raise ValueError(
+                    f'update_cells[{idx}] must be {{"cell": "B2", "value": ...}} or ["B2", ...], '
+                    'or pass update_cells as an object like {"B2": 123.45}'
+                )
+        return pairs
+    raise ValueError('update_cells must be a JSON object like {"B2": 123.45} or a list of {cell, value} items')
+
+
 def _apply_sheet_ops(
     ws, sheet_ops: dict, helpers: tuple[object, list[str], bool]
 ) -> None:
     coordinate_to_tuple, protected_sources, autofit_modified = helpers
+    allow_overwrite_formula = bool(sheet_ops.get("allow_overwrite_formula", False))
     modified_cols: set[int] = set()
-    for coord, val in (sheet_ops.get("update_cells") or {}).items():
+    for coord, val in _normalize_update_cells(sheet_ops.get("update_cells")):
         r, c = coordinate_to_tuple(str(coord).upper())
         anchor = _resolve_anchor_cell(ws, r, c)
-        anchor.value = coerce_tabular_cell(val)
+        coerced = coerce_tabular_cell(val)
+        _guard_formula_overwrite(ws, anchor, coerced, allow_overwrite_formula=allow_overwrite_formula)
+        anchor.value = coerced
         modified_cols.add(anchor.column)
     _apply_write_tables(ws, sheet_ops.get("write_tables") or [], coordinate_to_tuple, protected_sources, modified_cols)
     _apply_append_rows(ws, sheet_ops.get("append_rows") or [], protected_sources, modified_cols)
     target_cols = modified_cols | (_collect_formula_columns(ws) if autofit_modified else set())
     if autofit_modified and target_cols:
         autofit_worksheet(ws, columns=target_cols, only_widen=True, respect_existing_wrap=True)
+
+
+def _run_wb_edits(
+    wb, ops: dict, coordinate_to_tuple, autofit_modified: bool
+) -> list[str]:
+    protected_sources: list[str] = []
+    for sname, sheet_ops in ops["sheets"].items():
+        if sname not in wb.sheetnames:
+            raise ValueError(f"Worksheet not found: {sname!r}")
+        if not isinstance(sheet_ops, dict):
+            raise ValueError(f"Operations for sheet {sname!r} must be an object")
+        _apply_sheet_ops(wb[sname], sheet_ops, (coordinate_to_tuple, protected_sources, autofit_modified))
+    return protected_sources
 
 
 def apply_edits(
@@ -223,15 +317,23 @@ def apply_edits(
             "or use run_py.py - <<'PY' with openpyxl + xlsx_delivery.save_workbook_delivery()"
         )
 
+    if input_path.suffix.lower() in COMPAT_EXCEL_SUFFIXES:
+        with prepare_et_workbook(input_path, for_edit=True) as prep:
+            wb = _load_editable_workbook(openpyxl, prep.path, dest_path)
+            try:
+                protected_sources = _run_wb_edits(wb, ops, coordinate_to_tuple, autofit_modified)
+                if getattr(wb, "calculation", None) is not None:
+                    wb.calculation.fullCalcOnLoad = True
+                wb.save(dest_path)
+            finally:
+                wb.close()
+            return protected_sources
+
     wb = _load_editable_workbook(openpyxl, input_path, dest_path)
-    protected_sources: list[str] = []
     try:
-        for sname, sheet_ops in ops["sheets"].items():
-            if sname not in wb.sheetnames:
-                raise ValueError(f"Worksheet not found: {sname!r}")
-            if not isinstance(sheet_ops, dict):
-                raise ValueError(f"Operations for sheet {sname!r} must be an object")
-            _apply_sheet_ops(wb[sname], sheet_ops, (coordinate_to_tuple, protected_sources, autofit_modified))
+        protected_sources = _run_wb_edits(wb, ops, coordinate_to_tuple, autofit_modified)
+        if getattr(wb, "calculation", None) is not None:
+            wb.calculation.fullCalcOnLoad = True
         wb.save(dest_path)
     finally:
         wb.close()
@@ -249,7 +351,7 @@ def _load_ops(ops_arg: str) -> tuple[dict, str | None]:
 
 def _build_edit_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, required=True, help="source .xlsx/.xlsm/.xltx file")
+    parser.add_argument("--input", type=Path, required=True, help="source .xlsx/.xlsm/.xltx/.et/.ett file")
     parser.add_argument("--ops", required=True, help="edit operations JSON path or '-' for stdin")
     parser.add_argument("--output", required=True, help="output .xlsx path (bare filename in ./ for delivery)")
     autofit_group = parser.add_mutually_exclusive_group()
@@ -287,7 +389,8 @@ def _execute_edit(args: argparse.Namespace) -> tuple[dict, int]:
         ops, ops_file = _load_ops(args.ops)
         out_path = Path(args.output)
         if args.in_place:
-            suggested = f"{args.input.stem}_已填充{args.input.suffix or '.xlsx'}"
+            suggested_suf = args.input.suffix if args.input.suffix.lower() in EXCEL_SUFFIXES else ".xlsx"
+            suggested = f"{args.input.stem}_已填充{suggested_suf}"
             raise ValueError(
                 "--in-place is disabled: uploaded templates and inputs must stay untouched in ./; "
                 f"use a new --output filename such as {suggested!r}"
@@ -299,6 +402,15 @@ def _execute_edit(args: argparse.Namespace) -> tuple[dict, int]:
         fd, tmp_name = tempfile.mkstemp(prefix=".edit-", suffix=out_path.suffix or ".xlsx", dir=str(out_path.parent))
         os.close(fd)
         staged = Path(tmp_name)
+        src_warnings: list[str] = []
+        try:
+            feats = inspect_ooxml_features(args.input)
+            if feats.get("has_drawings_shapes"):
+                src_warnings.append("source_has_drawings_shapes: openpyxl save may drop textboxes/shapes under xl/drawings/")
+            if feats.get("has_slicers"):
+                src_warnings.append("source_has_slicers: openpyxl save may drop slicers under xl/slicers/")
+        except Exception:  # pylint: disable=broad-exception-caught
+            pass
         data_sources = apply_edits(args.input, staged, ops, autofit_modified=args.autofit_modified)
         protected = [*pre_protected, *data_sources, *([ops_file] if ops_file else [])]
         ensure_safe_new_output(out_path, protected_inputs=protected)
@@ -308,6 +420,8 @@ def _execute_edit(args: argparse.Namespace) -> tuple[dict, int]:
             )
         if audit_err is not None:
             return {"status": "error", "data": audit_err, "message": f"Edit audit failed with {audit_err['total_errors']} formula error(s)"}, 1
+        if src_warnings:
+            delivery_data.setdefault("warnings", []).extend(src_warnings)
         return {"status": "ok", "data": delivery_data, "message": "edit, audit, and archive completed"}, 0
     finally:
         if staged is not None and staged.exists():
@@ -323,7 +437,7 @@ def main(argv=None) -> int:
     except DependencyError as exc:
         print(f"edit_xlsx error: {exc}", file=sys.stderr)
         return _emit({"status": "error", "data": {"error_code": "DEPENDENCY_ERROR"}, "message": str(exc)}, 1)
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+    except Exception as exc:  # pylint: disable=broad-exception-caught
         print(f"edit_xlsx error: {exc}", file=sys.stderr)
         return _emit({"status": "error", "data": None, "message": str(exc)}, 1)
 

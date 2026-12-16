@@ -353,15 +353,41 @@ class ReaderAndRunnerTests(unittest.TestCase):
         self.assertEqual(res["archive_status"], "success")
         self.assertEqual(recorded[0]["output"], "summary.json")
 
-        # Test WPS/CFB rejections
+        # Test legacy .xls / .wps rejections vs OOXML .et/.ett support
         (self.work / "legacy.xls").write_bytes(read_xlsx.CFB_SIGNATURE + b"0000")
         with redirect_stdout(io.StringIO()) as out:
             self.assertEqual(read_xlsx.main(["legacy.xls"]), 1)
         self.assertEqual(json.loads(out.getvalue())["status"], "unsupported")
 
+        (self.work / "doc.wps").write_bytes(b"placeholder")
         with redirect_stdout(io.StringIO()) as out:
-            self.assertEqual(read_xlsx.main(["sheet.et"]), 1)
-        self.assertIn("et skill", json.loads(out.getvalue())["message"])
+            self.assertEqual(read_xlsx.main(["doc.wps"]), 1)
+        self.assertIn("wps skill", json.loads(out.getvalue())["message"])
+
+        # Real OOXML .et workbook can be read and converted cleanly (with template flag cleared on .ett -> .xlsx)
+        wb_et = openpyxl.Workbook()
+        wb_et.template = True
+        wb_et.active.title = "存款"
+        wb_et.active["A1"] = "机构"
+        wb_et.active["B1"] = "=10+5"
+        wb_et.save(self.work / "sheet.xltx")
+        wb_et.close()
+        (self.work / "sheet.xltx").rename(self.work / "sheet.ett")
+
+        with redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(read_xlsx.main(["sheet.ett"]), 0)
+        et_data = json.loads(out.getvalue())
+        self.assertEqual(et_data["source_format"], "ett")
+        self.assertEqual(et_data["sheets"][0]["rows"][0][1]["formula"], "=10+5")
+
+        recorded_conv = []
+        with mock.patch("xlsx_delivery.finalize_delivery", side_effect=_mock_finalize_factory(recorded_conv)):
+            conv_res = xlsx_delivery.convert_spreadsheet_delivery("sheet.ett", "sheet_conv.xlsx")
+        self.assertEqual(conv_res["status"], "verified")
+        self.assertIn("sheet.ett", recorded_conv[0]["protected_inputs"])
+        with zipfile.ZipFile(self.work / "sheet_conv.xlsx", "r") as zf:
+            self.assertIn(b"spreadsheetml.sheet.main+xml", zf.read("[Content_Types].xml"))
+            self.assertNotIn(b"template.main+xml", zf.read("[Content_Types].xml"))
 
     def test_delivery_filename_validation_and_user_notices(self):
         for bad in ("./a.xlsx", "sub/a.xlsx", "CON.xlsx", "bad?.xlsx", "../a.xlsx", ""):

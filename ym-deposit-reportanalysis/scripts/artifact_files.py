@@ -10,6 +10,36 @@ import stat
 from output_location import OutputLocation
 
 
+_PUNCTUATION_TRANSLATION = str.maketrans({
+    "“": '"',
+    "”": '"',
+    "‘": "'",
+    "’": "'",
+    "（": "(",
+    "）": ")",
+    "【": "[",
+    "】": "]",
+    "［": "[",
+    "］": "]",
+    "｛": "{",
+    "｝": "}",
+    "，": ",",
+    "：": ":",
+    "；": ";",
+    "！": "!",
+    "？": "?",
+    "—": "-",
+    "–": "-",
+    "\u3000": " ",
+    "\u00a0": " ",
+})
+
+
+def normalize_punctuation_name(name: str) -> str:
+    """Normalize Chinese/full-width punctuation in filenames and sheet names to ASCII equivalents."""
+    return name.translate(_PUNCTUATION_TRANSLATION)
+
+
 def reject_windows_or_parent_path(path_arg: str | Path, label: str = "file") -> Path:
     """Reject Windows drive/backslash paths and parent-dir traversal; encourage ./<filename>."""
     raw = os.fspath(path_arg)

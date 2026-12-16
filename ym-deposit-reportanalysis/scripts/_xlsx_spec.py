@@ -8,15 +8,17 @@ import datetime
 from pathlib import Path
 import re
 import zipfile
-from xml.etree import ElementTree as ET
 
 from _bootstrap import require_package
+from _et_compat import WPS_EXCEL_SUFFIXES, prepare_et_workbook
+from _inspect_fallbacks import parse_xml_bytes
 from archive_delivery import validate_input_path
 from autofit_xlsx import autofit_workbook, autofit_worksheet
 
 EXCEL_SUFFIXES = frozenset({".xlsx", ".xlsm", ".xltx"})
 TABULAR_SUFFIXES = frozenset({".csv", ".tsv"})
 SPREADSHEET_SUFFIXES = EXCEL_SUFFIXES | TABULAR_SUFFIXES
+SUPPORTED_EXCEL_INPUT_SUFFIXES = EXCEL_SUFFIXES | WPS_EXCEL_SUFFIXES
 
 FORBIDDEN_FUNCTIONS = ("XLOOKUP", "XMATCH", "SORT", "FILTER", "UNIQUE", "SEQUENCE")
 PREFIX_REQUIRED_FUNCTIONS = ("TEXTJOIN", "CONCAT", "IFS", "SWITCH", "MAXIFS", "MINIFS")
@@ -129,7 +131,7 @@ def _inspect_ooxml_parts(zf: zipfile.ZipFile, norm_to_raw: dict[str, str], featu
         if norm.startswith("xl/slicers/"):
             features["has_slicers"] = True
 
-    wb_root = ET.fromstring(zf.read(norm_to_raw["xl/workbook.xml"]))
+    wb_root = parse_xml_bytes(zf.read(norm_to_raw["xl/workbook.xml"]))
     for elem in wb_root.iter():
         tag = elem.tag.rsplit("}", 1)[-1]
         if tag == "sheet":
@@ -596,6 +598,8 @@ def build_workbook_from_spec(spec: dict, dest_path: Path) -> Path:
     seen_names: set[str] = set()
     for idx, sheet_cfg in enumerate(sheets_spec):
         _render_created_sheet(wb, idx, sheet_cfg, seen_names, style_ctx)
+    if getattr(wb, "calculation", None) is not None:
+        wb.calculation.fullCalcOnLoad = True
     wb.save(dest_path)
     return dest_path
 
@@ -743,25 +747,32 @@ def _apply_edit_columns_widths_charts(
         _add_chart(_target_sheet_for_op(wb, chart_spec, default_sheet), chart_spec)
 
 
-def _load_editable_wb(source_path: Path, dst_path: Path, allow_drop_shapes: bool):
-    src_suffix, dst_suffix = source_path.suffix.lower(), dst_path.suffix.lower()
-    if src_suffix not in EXCEL_SUFFIXES or dst_suffix not in EXCEL_SUFFIXES:
-        raise ValueError(f"Unsupported format conversion for edit: {src_suffix} -> {dst_suffix}")
-    features = inspect_ooxml_features(source_path)
+def _load_workbook_ooxml(load_path: Path, dst_suffix: str, keep_vba: bool, allow_drop_shapes: bool):
+    features = inspect_ooxml_features(load_path)
     if (features["has_drawings_shapes"] or features["has_slicers"]) and not allow_drop_shapes:
         raise ValueError(
             "Source workbook contains shapes/textboxes (xl/drawings/) or slicers (xl/slicers/) "
             "that openpyxl would drop on save; pass allow_drop_shapes=True to proceed or edit sheet XML directly"
         )
     openpyxl = require_package("openpyxl")
-    keep_vba = src_suffix == ".xlsm" or dst_suffix == ".xlsm"
     try:
-        wb = openpyxl.load_workbook(source_path, keep_vba=keep_vba, rich_text=True)
+        wb = openpyxl.load_workbook(load_path, keep_vba=keep_vba, rich_text=True)
     except TypeError:
-        wb = openpyxl.load_workbook(source_path, keep_vba=keep_vba)
-    if dst_suffix == ".xltx":
-        wb.template = True
+        wb = openpyxl.load_workbook(load_path, keep_vba=keep_vba)
+    wb.template = dst_suffix == ".xltx"
     return wb
+
+
+def _load_editable_wb(source_path: Path, dst_path: Path, allow_drop_shapes: bool):
+    src_suffix, dst_suffix = source_path.suffix.lower(), dst_path.suffix.lower()
+    if src_suffix not in SUPPORTED_EXCEL_INPUT_SUFFIXES or dst_suffix not in EXCEL_SUFFIXES:
+        raise ValueError(f"Unsupported format conversion for edit: {src_suffix} -> {dst_suffix}")
+    if src_suffix in WPS_EXCEL_SUFFIXES:
+        with prepare_et_workbook(source_path, for_edit=True) as prep:
+            keep_vba = prep.path.suffix.lower() == ".xlsm" or dst_suffix == ".xlsm"
+            return _load_workbook_ooxml(prep.path, dst_suffix, keep_vba, allow_drop_shapes)
+    keep_vba = src_suffix == ".xlsm" or dst_suffix == ".xlsm"
+    return _load_workbook_ooxml(source_path, dst_suffix, keep_vba, allow_drop_shapes)
 
 
 def edit_workbook_from_spec(
@@ -792,5 +803,7 @@ def edit_workbook_from_spec(
     _apply_row_col_adjustments(wb, spec, spec.get("default_sheet"))
     _apply_edit_cells_and_rows(wb, spec, base_ctx)
     _apply_edit_columns_widths_charts(wb, spec, base_ctx, autofit=autofit)
+    if getattr(wb, "calculation", None) is not None:
+        wb.calculation.fullCalcOnLoad = True
     wb.save(dest_path)
     return dest_path

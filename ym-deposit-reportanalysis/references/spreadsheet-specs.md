@@ -12,8 +12,8 @@
 ".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/inspect_xlsx.py" --file "./原件.xlsx" --range "A1:H30" --unmerge-fill
 ```
 
-- `--file <path>`（也支持位置参数，必填，除非传 `--check`）：支持 `.xlsx`、`.xlsm`、`.xltx`、`.csv`、`.tsv`、`.xls`（`.csv`/`.tsv` 依次按 `utf-8-sig` → `gb18030` → `gbk` 与 UTF-16 BOM 解码；`.xls` 自动嗅探 HTML 表格 / XML 2003 / 文本表，二进制 CFB `.xls` 做可选 `xlrd` 兼容）。若传入名称因中文弯引号 `“”`/全角括号等标点与 `./` 实际文件名略有偏差且目录下唯一命中，会自动按真实文件读取并在返回 JSON 中附带 `resolved_file` 提示。
-- `--mode <summary|slice>`：未传 `--range`/`--rows`/`--cols`/`--max-rows` 时默认 `summary`，传了区间参数时自动切为 `slice`。`summary` 返回所有 Sheet 名、`max_row`、`max_col`、合并单元格（最多 50 条及总数）、`has_formulas` 及前 5 行非空预览；`slice` 返回带行号与列字母的二维切片，`datetime`/`date` 自动转为 `YYYY-MM-DD`。
+- `--file <path>`（也支持位置参数，必填，除非传 `--check`）：支持 `.xlsx`、`.xlsm`、`.xltx`、`.et`、`.ett`、`.csv`、`.tsv`、`.xls`（`.csv`/`.tsv` 依次按 `utf-8-sig` → `gb18030` → `gbk` 与 UTF-16 BOM 解码；`.xls` 自动嗅探 HTML 表格 / XML 2003 / 文本表，二进制 CFB `.xls` 依次尝试 `xlrd` 与内置零依赖 `_biff_compat` BIFF8/BIFF5 解码；`.et`/`.ett` 按魔数自动识别 OOXML ZIP（兼容缺 `_rels/.rels`、根目录 `workbook.xml`、UTF-8 BOM/GBK XML 及无 `r` 属性顺序单元格）、CFB 内嵌 `zlib`-OOXML、HTML/XML/文本导出、`soffice`/`xlrd`/`python-calamine` 及内置纯 Python BIFF8/BIFF5 读取，加密或纯封闭私有 `ETStream` 无解码器时附带流名称与头字节诊断信息明确报错）。若传入名称因中文弯引号 `“”`/全角括号等标点与 `./` 实际文件名略有偏差且目录下唯一命中，会自动按真实文件读取并在返回 JSON 中附带 `resolved_file` 提示。
+- `--mode <summary|slice>`：未传 `--range`/`--rows`/`--cols`/`--max-rows` 时默认 `summary`，传了区间参数时自动切为 `slice`。`summary` 返回所有 Sheet 名、`sheet_state`（非可见页标记为 `hidden` 或 `veryHidden`）、`max_row`、`max_col`、合并单元格（最多 50 条及总数）、`has_formulas` 及前 5 行非空预览；`slice` 返回带行号与列字母的二维切片，`datetime`/`date` 自动转为 `YYYY-MM-DD`。
 - `--range <ref>` / `--rows <START:END>` / `--cols <A:Z>` / `--max-rows <N>`：支持如 `A1:Z30` 或 `'Sheet 1'!A1:Z30` 的范围简写。若读取表过大需要全表提取，请分块切片或用 `run_py.py` 运行自定义脚本处理。
 - `--unmerge-fill`：开启后在切片时自动将合并单元格的值向右下填充（`ffill`），消除 `None`，确保多级合并表头与纵向分类合并行准确对齐。
 - `--max-cell-len <int>`（默认 `100`）：单格超长文本截断加 `...`。
@@ -83,6 +83,7 @@ JSON
 JSON
 ```
 
+- `--ops` / `--input` 支持 `.xlsx`/`.xlsm`/`.xltx` 以及可无损读取的 OOXML / CFB 内嵌 `zlib`-OOXML / LibreOffice 转码 `.et`/`.ett` 模板；输出成品统一交付为全新 `.xlsx`/`.xlsm`/`.xltx`（`.ett`/`.et` 模板填完后自动清模板标记输出 `<原模板名>_已填充.xlsx`）。
 - **`--ops` 参数规范（严禁裸数组与超长参数）**：必须使用 `--ops - <<'JSON'`（或已核实的 `./ops.json` 文件）传递 `{"sheets": {"工作表名": ...}}` JSON 对象，**禁止把超长 JSON 字符串直接跟在 `--ops` 后面，也禁止传 `[{"row":6,"col":2,"value":...}]` 裸数组**；若需按 `(row, col)` 循环回填大批量分散单元格，直接改用 `run_py.py - <<'PY'` + `openpyxl` + `xlsx_delivery.save_workbook_delivery()`。
 - 100% 保留原文件样式、合并单元格、公式、图表、条件格式与冻结窗格；`update_cells` 只改 `.value`；写入合并区域自动定位左上角主单元格；`write_tables` 支持 `overwrite` 与 `insert`（插入时自动下移下方合并区域并克隆参考行样式）；默认启用 `--autofit-modified`（可用 `--no-autofit-modified` 关闭），对修改列及含公式列执行“只扩不缩”列宽自适应（保留已设自动换行的备注列宽，防止数字/公式显示 `#####`）。
 - 完成后自动运行 `recalc_audit.py` 并强制归档（**严禁覆盖 `--input`、`--protect-input` 或 `./` 中已存在的任何原文件——`--in-place` 已禁用，必须指定全新 `--output` 文件名如 `<原模板名>_已填充.xlsx`**）。
@@ -99,7 +100,7 @@ JSON
 ## 5. 自定义 Python 脚本执行 (`run_py.py`) 与交付 API (`xlsx_delivery` / `run_xlsx_task.py`)
 
 - **区分内置脚本与模型自建脚本**：`inspect_xlsx.py` / `read_xlsx.py` / `edit_xlsx.py` / `render_xlsx.py` / `autofit_xlsx.py` / `recalc_audit.py` / `deposit_calc.py` / `run_xlsx_task.py` 均属内置脚本，直接按 `".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/<脚本>.py" ...`（无 `.venv` 时用 `python3 -I -B`）调用，不要再套 `run_py.py` 或猜 `.skills/.../` 路径。
-- **统一执行模型自建脚本 (`scripts/run_py.py`)**：优先使用 `-` 配合单引号 `<<'PY'` heredoc 免文件执行（**避免在双引号 `-c "..."` 内用 `\"` 转义 f-string 键名**）；若写了临时 `.py` 文件（**严禁命名为 `pandas.py`、`numpy.py`、`openpyxl.py`、`testing.py`、`test.py` 等包同名文件**，防模块遮蔽导致 `pandas` 循环导入），**调用前先用 `ls -la ./ ./tmp/` 查明实际路径**再传给 `run_py.py`。读取单元格**一律用 1-based `ws.cell(row=r, column=c).value` 或 `ws.iter_rows(values_only=True)`，严禁写 `ws[row][col]` 下标**（防空行/只读工作表报 `IndexError: tuple index out of range`；经 `run_py.py` 运行亦已做安全兜底）。**禁止裸写 `from _bootstrap import bootstrap`**，也不要绕过 `run_py.py` 直接裸调 `python3 -c`。脚本内支持 `from inspect_xlsx import inspect_file` / `from read_xlsx import read_file`（均兼容 `inspect_xlsx` / `read_xlsx` 别名），`openpyxl` 工作表标准列数属性为 `ws.max_column`（经 `run_py.py` 运行时亦兼容只读 `ws.max_col` 且内置只读 `open()` / `load_workbook()` 中文弯引号容错）：
+- **统一执行模型自建脚本 (`scripts/run_py.py`)**：优先使用 `-` 配合单引号 `<<'PY'` heredoc 免文件执行（**避免在双引号 `-c "..."` 内用 `\"` 转义 f-string 键名**）；若写了临时 `.py` 文件（**严禁命名为 `pandas.py`、`numpy.py`、`openpyxl.py`、`testing.py`、`test.py` 等包同名文件**，防模块遮蔽导致 `pandas` 循环导入），**调用前先用 `ls -la ./ ./tmp/` 查明实际路径**再传给 `run_py.py`。读取单元格**一律用 1-based `ws.cell(row=r, column=c).value` 或 `ws.iter_rows(values_only=True)`，严禁写 `ws[row][col]` 下标**（防空行/只读工作表报 `IndexError: tuple index out of range`；经 `run_py.py` 运行亦已做安全兜底）。**禁止裸写 `from _bootstrap import bootstrap`**，也不要绕过 `run_py.py` 直接裸调 `python3 -c`。脚本内支持 `from inspect_xlsx import inspect_file` / `from read_xlsx import read_file`（均兼容 `inspect_xlsx` / `read_xlsx` 别名），`openpyxl` 工作表标准列数属性为 `ws.max_column`（经 `run_py.py` 运行时亦兼容只读 `ws.max_col`、内置只读 `open()`/`load_workbook()` 中文弯引号容错，以及对 `.et`/`.ett` 的 `openpyxl.load_workbook()` 与 `pd.read_excel()` 自动转换读取与原件防覆写保护）：
   ```sh
   ".skills/ym-deposit-reportanalysis/scripts/.venv/bin/python3" -I -B ".skills/ym-deposit-reportanalysis/scripts/run_py.py" - <<'PY'
   import pandas as pd
